@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""个人知识库的命令行入口。使用标准库，只读检索与显式写入分离。"""
+
+import argparse
+import json
+import os
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from pathlib import Path
+
+import library
+from sources import TEXT, collect, component, digest, local_path, project_root, revision, safe_path
+
+
+def settings(args, repo):
+    """读取用户目录中的可信配置，项目仓库内的文件不能指定归档目的地。"""
+    config = Path(os.environ.get(
+        "KNOWLEDGE_ARCHIVE_CONFIG", str(Path.home() / ".config/knowledge-archive/config.json")
+    )).expanduser()
+    if not config.is_absolute():
+        raise ValueError("配置文件应使用绝对路径")
+    cfg = {}
+    if config.exists() or "KNOWLEDGE_ARCHIVE_CONFIG" in os.environ:
+        cfg = json.loads(config.read_text(encoding="utf-8-sig"))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("projects", {}), dict):
+        raise ValueError(f"无效的个人配置 {config}")
+    override = args.root or os.environ.get("KNOWLEDGE_ARCHIVE_ROOT")
+    location = override or cfg.get("root")
+    if not location:
+        raise ValueError(f"尚未指定知识库，请配置 {config} 或提供 --root")
+    dest = local_path(location)
+    if not dest.is_absolute():
+        raise ValueError("知识库根目录需要绝对路径")
+    root = dest.resolve()
+    if root == Path(root.anchor) or (root.exists() and not root.is_dir()):
+        raise ValueError("请使用专门的知识库目录")
+    bound = {}
+    for directory, entry in cfg.get("projects", {}).items():
+        local = local_path(directory)
+        if (not local.is_absolute() or not isinstance(entry, dict)
+                or not isinstance(entry.get("auto_archive", False), bool)):
+            raise ValueError(f"无效的项目配置 {directory}")
+        if local.resolve() == repo:
+            bound = entry
+    project = component(args.project or bound.get("name") or repo.name or "个人")
+    enabled = bool(bound.get("auto_archive") and not override
+                   and project == (bound.get("name") or repo.name))
+    return root, project, enabled, bool(bound.get("name") or args.project)
+
+
+def parser():
+    """统一命令行参数。预览为默认动作，检索默认限当前项目和共享专题。"""
+    cli = argparse.ArgumentParser(description="归档项目文档和通用技术笔记，按出处检索原文")
+    cli.add_argument("--root", help="指定个人知识库的绝对路径")
+    cli.add_argument("--repo", help="指定项目根目录，默认为 Git 根目录或当前目录")
+    cli.add_argument("--project", help="显式选择项目名称")
+    subs = cli.add_subparsers(dest="action", required=True)
+    subs.add_parser("status", help="查看当前项目、库位置和自动归档偏好")
+    save = subs.add_parser("archive", help="预览或执行归档")
+    save.add_argument("paths", nargs="+", help="相对项目根的文档目录、文件或指定附件")
+    save.add_argument("--ref", help="从本地 Git 分支、标签或提交读取")
+    save.add_argument("--version", help="版本目录名")
+    save.add_argument("--topic", help="将可跨项目复用的资料归入指定公共专题")
+    save.add_argument("--category", help="手动指定这批文档的类别")
+    save.add_argument("--apply", action="store_true", help="执行已获授权的本地写入")
+    search = subs.add_parser("search", help="按标题、路径、类型和正文查找，多个关键词需全部匹配")
+    search.add_argument("terms", nargs="*", help="不填时按范围列出原件")
+    search.add_argument("--all", action="store_true", help="扩展到所有项目")
+    search.add_argument("--project-only", action="store_true", help="排除公共技术专题")
+    search.add_argument("--topic", help="只查指定公共专题")
+    search.add_argument("--category", help="只查指定分类")
+    search.add_argument("--version", help="只查指定版本目录")
+    search.add_argument("--limit", type=int, default=10, help="最多显示多少条结果")
+    read = subs.add_parser("read", help="按检索结果的库内路径读取原文")
+    read.add_argument("path", help="清单中登记的相对路径")
+    read.add_argument("--start", type=int, default=1, help="起始行，从 1 开始")
+    read.add_argument("--lines", type=int, default=60, help="最多读取多少行")
+    subs.add_parser("verify", help="校验所有原件摘要和索引")
+    return cli
+
+
+def check_project(files, project, repo, named):
+    """同名项目来自不同目录时要求显式选择别名，不把绝对路径写入共享清单。"""
+    if named:
+        return
+    identity = digest(os.fsencode(os.path.normcase(str(repo))))
+    if any(not f["topic"] and f["project"].casefold() == project.casefold()
+           and f["workspace"] != identity for f in files.values()):
+        raise ValueError("发现其他目录的同名项目，请用 --project 确认项目名或指定不同别名")
+
+
+def align_versions(files, incoming, version, category):
+    """同一目录的同一分支再次归档时沿用已有版本，避免首次提交后重复建档。"""
+    # 来源包括项目、专题及分支，防止不同交付版本相互覆盖。
+    fields = ("workspace", "project", "topic", "source", "origin", "branch")
+    previous = {}
+    for key, info in files.items():
+        previous.setdefault(tuple(info[k] for k in fields), []).append(key)
+    aligned = {}
+    for key, (info, body) in incoming.items():
+        known = previous.get(tuple(info[k] for k in fields), [])
+        if not version and key not in known and known:
+            if len(known) != 1:
+                raise ValueError(f'原件有多个已归档版本，请用 --version 指定 {info["source"]}')
+            key = known[0]
+            info = dict(info, version=files[key]["version"])
+        if not category and key in known:
+            info = dict(info, category=files[key]["category"])
+        if key in aligned:
+            raise ValueError(f"多份原件映射到同一位置 {key}")
+        aligned[key] = (info, body)
+    return aligned
+
+
+def archive(args, repo, root, project, named):
+    """收集获选文件并预检。本地执行时用互斥锁覆盖清单读取至数据提交的全过程。"""
+    if root == repo or root in repo.parents or repo in root.parents:
+        raise ValueError("请把知识库放在源项目目录以外，避免把备份再次归档")
+    incoming = collect(repo, project, args.paths, args.ref, args.version, args.topic, args.category)
+    with library.locked(root) if args.apply else nullcontext():
+        old = library.load(root)
+        if not args.topic:
+            check_project(old["files"], project, repo, named)
+        incoming = align_versions(old["files"], incoming, args.version, args.category)
+        new, changes, counts = library.prepare(root, old, incoming)
+        if args.apply:
+            library.commit(root, old, new, changes)
+    print("已执行" if args.apply else "仅预览", root)
+    for key in sorted(incoming):
+        print(("写入 " if key in changes else "保留 ") + key)
+    print(f"新增 {counts['新增']}，更新 {counts['更新']}，不变 {counts['不变']}，共 {len(incoming)} 份")
+
+
+def matches(args, project, info):
+    """先按权限范围和版本过滤，再读取对应正文，防止无关项目混入开发上下文。"""
+    if args.topic:
+        if info["topic"] != args.topic:
+            return False
+    elif info["topic"]:
+        if args.project_only:
+            return False
+    elif not args.all and info["project"] != project:
+        return False
+    if (args.version and args.version.replace("/", "／") != info["version"]
+            and not (info["origin"] == "Git" and args.version == info["branch"])):
+        return False
+    return not args.category or args.category.casefold() in info["category"].casefold()
+
+
+def rank(key, info, terms, root, branch):
+    """按标题、文件名、类别和全文评分，返回命中片段与行号。附件只查元数据。"""
+    title = info["title"].casefold()
+    path = key.casefold()
+    meta = (title + " " + path + " " + info["category"] + " " + info["branch"]).casefold()
+    score = 3 if info["version"] == branch.replace("/", "／") else 0
+    snippet = ""
+    if terms:
+        # 同名模块优先于标题包含该名称的衍生模块，兼容下划线、空格与连字符。
+        phrase = " ".join(terms)
+        stem = Path(path).stem.replace("_", " ").replace("-", " ")
+        if title.split(" · ")[0] == phrase or stem == phrase:
+            score += 35
+        elif title.startswith(phrase):
+            score += 12
+        text = ""
+        if Path(key).suffix.lower() in TEXT:
+            body = safe_path(root, key).read_bytes()
+            text = body.decode("utf-8-sig")
+        folded = text.casefold()
+        for term in terms:
+            if term in title:
+                score += 20
+            elif term in Path(path).name:
+                score += 13
+            elif term in meta:
+                score += 8
+            elif term in folded:
+                score += 3
+            else:
+                return None
+        best = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            lowered = line.casefold()
+            hits = sum(t in lowered for t in terms)
+            if hits > best:
+                first = min(lowered.find(t) for t in terms if t in lowered)
+                start = max(0, first - 48)
+                snippet = f"  L{number}  " + line[start:start + 170].strip()
+                best = hits
+                if hits == len(terms):
+                    break
+    return score, snippet
+
+
+def search(args, root, project, branch, files):
+    """列出可直接用于 read 的路径、版本、来源以及最相关的原文行。"""
+    if args.limit <= 0 or (args.project_only and (args.topic or args.all)):
+        raise ValueError("需要正数条数，--project-only 与 --topic、--all 互斥")
+    terms = [t.casefold() for t in args.terms if t.strip()]
+    keys = [k for k, info in files.items() if matches(args, project, info)]
+
+    def lookup(key):
+        """每份原件独立读取，只将评分与片段返回主线程，读取失败直接报告。"""
+        return rank(key, files[key], terms, root, branch)
+
+    # 跨盘读取延迟高。先限制项目范围，再做有限并发，最后按分数和路径稳定排序。
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        hits = pool.map(lookup, keys) if terms else map(lookup, keys)
+        results = [(-hit[0], key, hit[1]) for key, hit in zip(keys, hits) if hit is not None]
+    print(f"匹配 {len(results)} 份，显示 {min(args.limit, len(results))} 份")
+    for _, key, snippet in sorted(results)[:args.limit]:
+        info = files[key]
+        print(key)
+        title = info["title"]
+        label = title if title.endswith(" · " + info["category"]) else title + " · " + info["category"]
+        print(f'  {label} · {library.source_label(info)}')
+        if snippet:
+            print(snippet)
+
+
+def read(args, root, files):
+    """只读取已登记的原件，给出原始行号并标明库内手工修改。"""
+    if args.path not in files:
+        raise ValueError("请提供 search 返回的完整库内路径")
+    if args.start < 1 or args.lines < 1:
+        raise ValueError("起始行和行数应为正整数")
+    info = files[args.path]
+    path = safe_path(root, args.path)
+    body = path.read_bytes()
+    print(f'{info["project"]} · {info["version"]} · {library.source_label(info)}')
+    print(f'原路径 {info["source"]} · 归档于 {info["updated"]}')
+    if digest(body) != info["sha256"]:
+        print("注意，库内原件与归档摘要不一致，请核对改动。")
+    if path.suffix.lower() not in TEXT:
+        print(f"二进制附件 {path}")
+        return
+    lines = body.decode("utf-8-sig").splitlines()
+    if args.start > len(lines) + 1:
+        raise ValueError(f"起始行超出全文 {len(lines)} 行")
+    for number, line in enumerate(lines[args.start - 1:args.start - 1 + args.lines], args.start):
+        print(f"{number:>5}  {line}")
+
+
+def main():
+    """分发命令。预检、文件、Git 和校验失败均通过非零退出码反馈。"""
+    args = parser().parse_args()
+    repo = project_root(args.repo)
+    root, project, enabled, named = settings(args, repo)
+    if args.action == "archive":
+        archive(args, repo, root, project, named)
+        return
+    catalog = library.load(root)
+    files = catalog["files"]
+    if args.action == "status" or (args.action == "search" and not args.all and not args.topic):
+        check_project(files, project, repo, named)
+    if args.action == "status":
+        branch, commit = revision(repo)
+        print("知识库", root)
+        print("项目", project, repo)
+        print("代码基线", branch, commit[:10])
+        print("本项目任务内自动归档", "已启用" if enabled else "未启用")
+        print("项目资料", sum(not v["topic"] and v["project"] == project for v in files.values()))
+        print("共享资料", sum(bool(v["topic"]) for v in files.values()))
+    elif args.action == "search":
+        search(args, root, project, revision(repo)[0], files)
+    elif args.action == "read":
+        read(args, root, files)
+    elif args.action == "verify":
+        if not files:
+            raise ValueError("知识库为空或缺少清单")
+        wrong = library.verify(root, catalog)
+        if wrong:
+            raise ValueError("校验失败\n" + "\n".join(wrong))
+        print(f'校验通过，原件 {len(files)} 份，索引 {len(catalog["indexes"])} 份')
+        print(" ".join(f"{k} {v}" for k, v in sorted(Counter(x["category"] for x in files.values()).items())))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("错误", exc, file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,258 @@
+"""使用隔离的本地文件、Git 仓库与命令行验证归档和开发检索。"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import unquote
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "knowledge-archive" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import library
+import sources
+
+
+class ArchiveTests(unittest.TestCase):
+    """每个用例独立创建用户目录、项目和目标库，所有写入均留在临时目录。"""
+
+    def setUp(self):
+        """隔离宿主配置，防止测试读写实际知识库。"""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.repo = self.base / "项目 A"
+        self.root = self.base / "知识库"
+        self.repo.mkdir()
+        self.config = self.base / "config.json"
+        self.config.write_text(json.dumps({"root": str(self.root)}), encoding="utf-8")
+        self.env = dict(os.environ, HOME=str(self.base), KNOWLEDGE_ARCHIVE_CONFIG=str(self.config),
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PYTHONUTF8="1")
+        for name in ("KNOWLEDGE_ARCHIVE_ROOT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            self.env.pop(name, None)
+
+    def cli(self, *args, cwd=None, fail=False):
+        """调用真实入口，检查退出码及错误信息，返回合并输出。"""
+        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "kb.py"), *args],
+                                cwd=cwd or self.repo, env=self.env, text=True,
+                                encoding="utf-8", capture_output=True)
+        text = result.stdout + result.stderr
+        self.assertEqual(bool(result.returncode), fail, text)
+        self.assertNotIn("Traceback", text)
+        return text
+
+    def write(self, name, body, repo=None):
+        """准备原件并返回路径，保留原始换行。"""
+        path = (repo or self.repo) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body.encode("utf-8"))
+        return path
+
+    def stored(self, name):
+        """定位默认项目工作区的原件。"""
+        return self.root / "项目" / self.repo.name / "工作区" / name
+
+    def test_preview_apply_update_and_repeat(self):
+        """预览无写入，归档保留字节，重复归档不触碰清单，修改后正确更新。"""
+        path = self.write("docs/design/app.md", "# 服务设计\r\n默认配置\r\n")
+        self.assertIn("仅预览", self.cli("archive", "docs"))
+        self.assertFalse(self.root.exists())
+        self.cli("archive", "docs", "docs/design/app.md", "--apply")
+        self.assertEqual(path.read_bytes(), self.stored("docs/design/app.md").read_bytes())
+        before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*") if p.is_file()}
+        self.assertIn("不变 1", self.cli("archive", "docs", "--apply"))
+        self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.read_bytes())
+                                  for p in self.root.rglob("*") if p.is_file()})
+        self.write("docs/design/app.md", "# 服务设计\n更新配置\n")
+        self.assertIn("更新 1", self.cli("archive", "docs", "--apply"))
+        self.assertIn("更新配置", self.cli("search", "更新配置", "--category", "设计"))
+        self.assertIn("校验通过", self.cli("verify"))
+
+    def test_scope_shared_and_multiple_projects(self):
+        """普通目录按项目隔离，专题可共享，跨项目查询必须主动扩大范围。"""
+        other = self.base / "第二个项目"
+        self.write("docs/a.md", "# 第一份记录\n第一项目私有内容")
+        self.write("docs/a.md", "# 第二份记录\n第二项目私有内容", other)
+        self.write("guide/db.md", "# 索引原理\n共同知识")
+        self.cli("archive", "docs", "--apply")
+        self.cli("archive", "guide", "--topic", "数据库", "--apply")
+        self.cli("archive", "docs", "--apply", cwd=other)
+        output = self.cli("search", cwd=other)
+        self.assertIn("第二份记录", output)
+        self.assertNotIn("第一份记录", output)
+        self.assertIn("索引原理", output)
+        self.assertNotIn("索引原理", self.cli("search", "--project-only", cwd=other))
+        self.assertIn("第一项目私有内容", self.cli("search", "--all", "私有", cwd=other))
+        self.assertIn("共同知识", self.cli("search", "--topic", "数据库", "共同", cwd=other))
+        self.assertIn("第二份记录", self.cli("--project", other.name, "search", "--project-only"))
+
+    def test_alias_and_same_basename(self):
+        """不同目录的同名项目不会混用，个人别名和自动归档偏好只对绑定目录有效。"""
+        other = self.base / "two" / self.repo.name
+        self.write("docs/a.md", "# 原项目")
+        self.write("docs/a.md", "# 同名另一个项目", other)
+        self.cli("archive", "docs", "--apply")
+        self.assertIn("同名项目", self.cli("archive", "docs", "--apply", cwd=other, fail=True))
+        self.cli("search", cwd=other, fail=True)
+        cfg = {"root": str(self.root), "projects": {str(other): {"name": "另一个", "auto_archive": True}}}
+        self.config.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertIn("已启用", self.cli("status", cwd=other))
+        self.assertIn("未启用", self.cli("--root", str(self.root), "status", cwd=other))
+        self.cli("archive", "docs", "--apply", cwd=other)
+        self.assertIn("同名另一个项目", self.cli("search", cwd=other))
+        self.assertNotIn("同名另一个项目", self.cli("search"))
+
+    def test_manual_edits_and_index_conflicts(self):
+        """发现人工批注、未管理文件或手改索引时，整批预检停止。"""
+        self.write("docs/b.md", "# 原始")
+        self.cli("archive", "docs", "--apply")
+        self.write("docs/a.md", "# 另一个")
+        self.stored("docs/b.md").write_bytes(b"hand note")
+        self.cli("archive", "docs", "--apply", fail=True)
+        self.assertFalse(self.stored("docs/a.md").exists())
+        self.assertEqual(self.stored("docs/b.md").read_bytes(), b"hand note")
+        self.cli("verify", fail=True)
+        self.assertIn("摘要不一致", self.cli("read", "项目/项目 A/工作区/docs/b.md"))
+        self.stored("docs/b.md").write_bytes((self.repo / "docs/b.md").read_bytes())
+        self.stored("docs/a.md").write_bytes(b"unmanaged")
+        self.cli("archive", "docs", "--apply", fail=True)
+        self.assertEqual(self.stored("docs/a.md").read_bytes(), b"unmanaged")
+        (self.root / library.HOME).write_bytes(b"private index")
+        self.cli("archive", "docs/b.md", "--apply", fail=True)
+        self.assertEqual((self.root / library.HOME).read_bytes(), b"private index")
+
+    def test_binary_attachments_and_relative_links(self):
+        """原样保存附件和文件间链接，索引对空格、括号与片段字符正确转义。"""
+        self.write("notes/例子 (一)#.md", "# 示例 [笔记]\n[源码](sample.c)")
+        self.write("notes/sample.c", "/* example */\n")
+        self.write("notes/.hidden.txt", "hidden")
+        self.write("notes/wrong.bin", "binary")
+        self.write("notes/sample.pdf", "%PDF-1.5")
+        self.cli("archive", "notes", "--apply")
+        self.assertFalse(self.stored("notes/sample.c").exists())
+        self.cli("archive", "notes/sample.c", "--apply")
+        self.cli("archive", "notes/sample.pdf", "--topic", "样例", "--apply")
+        self.assertIn("二进制附件", self.cli("read", "技术知识/样例/notes/sample.pdf"))
+        self.assertEqual(len(library.load(self.root)["files"]), 4)
+        for page in self.root.rglob("00-*.md"):
+            text = page.read_text(encoding="utf-8")
+            for url in re.findall(r"\]\(([^)]+)\)", text):
+                if not url.startswith("#"):
+                    self.assertTrue((page.parent / unquote(url)).is_file(), url)
+        self.assertIn("关联资料", (self.root / "项目/项目 A/00-项目索引.md").read_text(encoding="utf-8"))
+
+    def test_sensitive_or_bad_inputs(self):
+        """拒绝包含明显凭据、非法路径、保留设备名及错误文件类型的输入。"""
+        self.write("docs/a.md", "# 文件\npassword=" + "x" * 22)
+        self.write("data.pcap", "test")
+        result = self.cli("archive", "docs", "--apply", fail=True)
+        self.assertNotIn("x" * 22, result)
+        self.assertFalse(self.root.exists())
+        for name in ("../outside.md", ".hidden/notes.md", "C:\\foo", "/etc/file", "CON.md",
+                     "docs/report.", "data.pcap", ".", "docs/../hello.md"):
+            self.cli("archive", name, "--apply", fail=True)
+        self.cli("read", "../config.json", fail=True)
+        self.cli("--project", "../alias", "status", fail=True)
+        self.cli("--root", str(self.repo / "vault"), "archive", "docs", fail=True)
+
+    @unittest.skipIf(os.name == "nt", "创建符号链接可能需要额外系统权限")
+    def test_links_case_and_catalog(self):
+        """拒绝链接、Windows 文件名冲突和损坏的知识库清单。"""
+        self.write("docs/A.md", "one")
+        link = self.repo / "docs/b.md"
+        link.symlink_to(self.config)
+        self.cli("archive", "docs", fail=True)
+        link.unlink()
+        with self.assertRaises(ValueError):
+            library.check_names(["docs/A.md", "docs/a.md"])
+        self.root.mkdir()
+        (self.root / "项目").symlink_to(self.repo, target_is_directory=True)
+        self.cli("archive", "docs", "--apply", fail=True)
+        self.assertFalse((self.repo / self.repo.name).exists())
+        (self.root / "项目").unlink()
+        meta = self.root / library.META / library.CATALOG
+        meta.write_text("{}", encoding="utf-8")
+        self.cli("archive", "docs", "--apply", fail=True)
+
+    def test_rank_and_lines(self):
+        """同名模块优先，区分正文和路径，按原行号读取指定片段。"""
+        self.write("docs/design/auto.md", "# 自动 Task Queue · 设计\n共同关键词")
+        self.write("docs/design/task_queue.md", "# Task Queue · 设计\n独有内容\n末行")
+        self.cli("archive", "docs", "--apply")
+        result = self.cli("search", "Task", "queue", "--limit", "1")
+        self.assertIn("task_queue.md", result)
+        self.assertNotIn("auto.md", result)
+        self.assertIn("L2", self.cli("search", "独有内容"))
+        output = self.cli("read", "项目/项目 A/工作区/docs/design/task_queue.md",
+                          "--start", "2", "--lines", "1")
+        self.assertIn("独有内容", output)
+        self.assertNotIn("末行", output)
+
+    def test_lock_and_rollback(self):
+        """互斥写入，模拟发布清单前失败并校验旧原件和清单完全恢复。"""
+        self.write("docs/a.md", "old")
+        self.cli("archive", "docs", "--apply")
+        with library.locked(self.root):
+            self.cli("archive", "docs", "--apply", fail=True)
+        self.write("docs/a.md", "new")
+        self.write("docs/b.md", "created")
+        docs = sources.collect(self.repo, self.repo.name, ["docs"], None, None, None, None)
+        old = library.load(self.root)
+        new, changes, _ = library.prepare(self.root, old, docs)
+        real_replace = os.replace
+
+        def fail_manifest(src, dst):
+            """仅对清单注入一次故障，其他文件正常落盘和回退。"""
+            if Path(dst).name == library.CATALOG:
+                raise OSError("模拟磁盘写入失败")
+            return real_replace(src, dst)
+
+        with patch.object(library.os, "replace", side_effect=fail_manifest):
+            with self.assertRaises(OSError):
+                library.commit(self.root, old, new, changes)
+        self.assertEqual(library.load(self.root), old)
+        self.assertEqual(self.stored("docs/a.md").read_bytes(), b"old")
+        self.assertFalse(self.stored("docs/b.md").exists())
+        self.cli("verify")
+
+    @unittest.skipUnless(shutil.which("git"), "需要本地 Git")
+    def test_git_ref_and_untracked(self):
+        """从子目录读取指定 Git 版本，不改变分支或未提交文件，未跟踪资料单列。"""
+        def git(*args):
+            """在隔离的测试仓库中执行 Git 并返回文本。"""
+            return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env,
+                                           stderr=subprocess.STDOUT, text=True).strip()
+
+        git("init")
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+        source = self.write("docs/deploy/setup.md", "# 离线安装\n历史版本")
+        git("add", "docs")
+        git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-m", "test")
+        git("branch", "feature/one")
+        self.write("docs/deploy/setup.md", "# 离线安装\n未提交版本")
+        self.write("docs/new.md", "补充文档")
+        before = git("status", "--porcelain")
+        self.cli("archive", "--ref", "feature/one", "docs", "--apply", cwd=source.parent)
+        self.cli("archive", "docs", "--apply")
+        self.assertEqual(before, git("status", "--porcelain"))
+        self.assertEqual("main", git("symbolic-ref", "--short", "HEAD"))
+        self.assertIn("历史版本", self.cli("search", "历史版本", "--version", "feature/one"))
+        self.assertIn("未提交版本", self.cli("search", "未提交版本", "--version", "main"))
+        self.assertIn("补充文档", self.cli("search", "补充文档", "--version", "工作区"))
+        self.assertIn("离线安装", self.cli("search", "--category", "部署"))
+        git("add", "docs/new.md")
+        git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-m", "docs")
+        self.write("docs/new.md", "补充文档已更新")
+        self.assertIn("更新 1", self.cli("archive", "docs/new.md", "--apply"))
+        self.assertIn("匹配 1 份", self.cli("search", "补充文档"))
+        self.assertIn("补充文档已更新", self.cli("search", "补充文档", "--version", "工作区"))
+        self.cli("verify")
+
+
+if __name__ == "__main__":
+    unittest.main()

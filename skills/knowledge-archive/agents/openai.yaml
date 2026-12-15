@@ -1,0 +1,4 @@
+interface:
+  display_name: "研发知识库"
+  short_description: "按项目归档需求、设计、部署和技术资料，开发时检索原文与来源"
+  default_prompt: "使用 $knowledge-archive 查找与当前项目和任务相关的文档，标明版本和出处，并将已授权的文档变更归档。"

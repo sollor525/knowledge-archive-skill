@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.coverage
+.pytest_cache/
+.DS_Store
+*.skill
+*.zip
+.knowledge-archive/
+config.json
+knowledge-base/
+.env
+.env.*
