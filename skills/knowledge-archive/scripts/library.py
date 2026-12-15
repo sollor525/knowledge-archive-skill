@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import reading
+from categories import FOLDERS
 from sources import classify, component, digest, eligible, relative, safe_path, title_of
 
 
@@ -65,7 +66,10 @@ def load(root):
             path = relative(info.get("path"))
             if (path != info["path"] or not path.startswith(base + "/") or not path.endswith(".md")
                     or not re.fullmatch(r"[0-9a-f]{64}", str(info.get("saved", "")))
-                    or not isinstance(info.get("edits"), list)):
+                    or not isinstance(info.get("edits"), list)
+                    or ("override" in info and info["override"] not in tuple(FOLDERS))
+                    or not isinstance(info.get("delivery", []), list)
+                    or not all(isinstance(v, str) for v in info.get("delivery", []))):
                 raise ValueError(f"阅读副本记录无效 {key}")
         elif set(info) - fields:
             raise ValueError(f"旧版记录中存在未知字段 {key}")
@@ -224,10 +228,12 @@ def snapshot(root, catalog, scopes=None):
         return dict(pool.map(checked, [*managed, *catalog["indexes"]]))
 
 
-def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None):
+def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None, delivery_check=False):
     """预览或生成更新计划。旧目录和过滤项只经显式整理处理，普通归档不清空旧库。"""
     if catalog["format"] == 1 and not organize:
         raise ValueError("旧版知识库请先运行 organize 预览，再用 organize --apply 整理")
+    if not organize and needs_migration(catalog):
+        raise ValueError("旧项目分类请先预览 organize，核对后再用 organize --apply 整理")
     # 日常归档只重排受影响的项目或专题。显式整理和校验才读取全部正文。
     scopes = None if organize else {reading.scope(v) for v, _ in incoming.values()}
     before = snapshot(root, catalog, scopes)
@@ -240,16 +246,20 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
         if scopes is not None and reading.scope(old) not in scopes:
             untouched[key] = old
             continue
-        if organize and not eligible(old["source"], old["title"]):
+        if organize and not old["topic"] and not eligible(old["source"], old["title"]):
             counts["移出"] += 1
             continue
         body = reading.original(old, before[old.get("path", key)])
-        if organize and not eligible(old["source"], title_of(old["source"], body)):
-            counts["移出"] += 1
-            continue
-        files[key] = old.copy()
-        if organize and old["category"] in ("测试与性能", "评审与复盘"):
-            files[key]["category"] = classify(old["source"], old["title"])
+        info = old.copy()
+        if organize and not old["topic"]:
+            # 旧分类曾以 modules/ 为准，必须从还原的原文重新判断，不能沿用错误标签。
+            title = title_of(old["source"], body)
+            kind = classify(old["source"], title, body, old.get("override"))
+            if not kind:
+                counts["移出"] += 1
+                continue
+            info.update(category=kind, title=title)
+        files[key] = info
         bodies[key] = body
 
     if prefer:
@@ -265,7 +275,14 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
         prior = files.get(key)
         if prior and any(prior[k] != info[k] for k in ("source", "project", "topic")):
             raise ValueError(f"其他来源已占用该位置 {key}")
-        if prior and all(prior[k] == info[k] for k in ("sha256", "category", "version")):
+        if prior and all(prior.get(k) == info.get(k) for k in ("sha256", "category", "version", "override")):
+            # 相同正文可以分次确认交付用途，避免窄范围复核抹掉既有入口。正文变更时重新判定。
+            if "delivery" in info:
+                roles = sorted(set(prior.get("delivery", [])) | set(info["delivery"]))
+                if roles != prior.get("delivery", []):
+                    files[key]["delivery"] = roles
+                    counts["更新"] += 1
+                    continue
             counts["不变"] += 1
             continue
         files[key] = dict(info, updated=stamp)
@@ -279,7 +296,9 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
     targets = reading.references(files, bodies)
     desired = {}
     for key, info in files.items():
-        rendered = reading.render(info, bodies[key], targets)
+        # 只检查本次选入的交付文档。历史版本和未选中的资料不参与本批缺项判断。
+        checked = delivery_check and key in incoming and not info["topic"]
+        rendered = reading.render(info, bodies[key], targets, checked)
         if reading.original(info, rendered) != bodies[key]:
             raise ValueError(f"阅读副本未能还原原文 {key}")
         desired[info["path"]] = rendered
@@ -303,10 +322,17 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
     return updated, changes, counts
 
 
+def needs_migration(catalog):
+    """旧目录仍可按摘要校验和只读检索，显式整理后才能按新规则增量归档。"""
+    return any(not v["topic"] and (v["category"] not in FOLDERS or
+               v.get("path", "").split("/")[2:3] != [FOLDERS[v["category"]]])
+               for v in catalog["files"].values())
+
+
 def verify(root, catalog):
     """验证原始摘要、阅读副本与导航的一致性。旧库可先校验再整理。"""
     snapshot(root, catalog)
-    if catalog["format"] == 1:
+    if catalog["format"] == 1 or needs_migration(catalog):
         return []
     pages = reading.indexes(catalog["files"])
     if {k: digest(v) for k, v in pages.items()} != catalog["indexes"]:

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
+import delivery
 import library
 import reading
 from sources import DOCUMENTS, collect, component, digest, local_path, project_root, revision, safe_path
@@ -64,9 +65,11 @@ def parser():
     save.add_argument("--ref", help="从本地 Git 分支、标签或提交读取")
     save.add_argument("--version", help="用于检索和区分文档的版本名")
     save.add_argument("--topic", help="将可跨项目复用的资料归入指定公共专题")
-    save.add_argument("--category", help="手动指定这批文档的类别")
+    save.add_argument("--category", help="指定项目类别（需求文档、开发设计、测试验收、接口与集成、部署与运维）")
+    save.add_argument("--require", metavar="事项列表",
+                      help="检查本次交付，缺项时不写入。用逗号选择 " + "、".join(delivery.TOPICS))
     save.add_argument("--apply", action="store_true", help="执行已获授权的本地写入")
-    tidy = subs.add_parser("organize", help="预览全库整理，排除非 Markdown、评审和测试资料")
+    tidy = subs.add_parser("organize", help="预览全库项目五类目录，移出一次性报告和过程记录")
     tidy.add_argument("--prefer-version", help="同源文档以指定项目的这个版本为主，其他版本另列")
     tidy.add_argument("--apply", action="store_true", help="整理全库并移出被排除的受管副本")
     search = subs.add_parser("search", help="按标题、路径、类型和正文查找，多个关键词需全部匹配")
@@ -119,7 +122,7 @@ def align_versions(files, incoming, version, category):
                 raise ValueError(f'原件有多个已归档版本，请用 --version 指定 {info["source"]}')
             key = known[0]
             info = dict(info, version=files[key]["version"])
-        if not category and key in known:
+        if info["topic"] and not category and key in known:
             info = dict(info, category=files[key]["category"])
         if key in aligned:
             raise ValueError(f"多份原件映射到同一位置 {key}")
@@ -131,13 +134,27 @@ def archive(args, repo, root, project, named):
     """收集获选文件并预检。本地执行时用互斥锁覆盖清单读取至数据提交的全过程。"""
     if root == repo or root in repo.parents or repo in root.parents:
         raise ValueError("请把知识库放在源项目目录以外，避免把备份再次归档")
-    incoming = collect(repo, project, args.paths, args.ref, args.version, args.topic, args.category)
+    if args.topic and args.require is not None:
+        raise ValueError("--require 仅用于项目交付，不能与 --topic 一起使用")
+    wanted = delivery.required(args.require) if args.require is not None else []
+    skipped = set()
+    # 先验证输入，避免无效或敏感的资料创建空库。获取锁后再次核对所依据的清单。
+    baseline = library.load(root)
+    incoming = collect(repo, project, args.paths, args.ref, args.version, args.topic, args.category,
+                       skipped, baseline["files"], allow_empty=bool(wanted))
+    if not args.topic:
+        check_project(baseline["files"], project, repo, named)
+    incoming = align_versions(baseline["files"], incoming, args.version, args.category)
+    for name in sorted(skipped):
+        print("跳过", name)
+    if wanted:
+        # 把缺项留在源项目处理。检查失败时尚未创建库、写入清单或发布任何部分。
+        delivery.check(incoming, wanted)
     with library.locked(root) if args.apply else nullcontext():
         old = library.load(root)
-        if not args.topic:
-            check_project(old["files"], project, repo, named)
-        incoming = align_versions(old["files"], incoming, args.version, args.category)
-        new, changes, counts = library.prepare(root, old, incoming)
+        if old != baseline:
+            raise ValueError("归档准备期间清单已更新，请重新预览")
+        new, changes, counts = library.prepare(root, old, incoming, delivery_check=bool(wanted))
         if args.apply:
             library.commit(root, old, new, changes)
     print("已执行" if args.apply else "仅预览", root)
@@ -161,6 +178,10 @@ def organize(args, root, project):
     print("已整理" if args.apply else "仅预览", root)
     for key in sorted(set(old["files"]) - set(new["files"])):
         print("移出", old["files"][key].get("path", key))
+    for key, item in sorted(new["files"].items()):
+        source = old["files"][key].get("path", key)
+        if item["path"] != source:
+            print("调整", source, "→", item["path"])
     moved = sum(old["files"][k].get("path", k) != v["path"] for k, v in new["files"].items())
     print(f'保留 {len(new["files"])} 篇，移出 {counts["移出"]} 份，调整路径 {moved} 篇，'
           f'索引 {len(new["indexes"])} 份，文件变更 {len(changes)} 项')
@@ -307,11 +328,13 @@ def main():
     elif args.action == "read":
         read(args, root, files)
     elif args.action == "verify":
-        if not files:
+        if not files and not (library.metadata(root) / library.CATALOG).is_file():
             raise ValueError("知识库为空或缺少清单")
         wrong = library.verify(root, catalog)
         if wrong:
             raise ValueError("校验失败\n" + "\n".join(wrong))
+        if library.needs_migration(catalog):
+            print("当前是旧目录，已核对原件和索引摘要。使用 organize 预览分类迁移。")
         print(f'校验通过，原件 {len(files)} 份，索引 {len(catalog["indexes"])} 份')
         print(" ".join(f"{k} {v}" for k, v in sorted(Counter(x["category"] for x in files.values()).items())))
 

@@ -71,12 +71,14 @@ class ReadingTests(unittest.TestCase):
         self.cli("verify")
         self.assertIn("匹配 2 份", self.cli("search", "队列"))
         side = self.stored("docs/requirements/queue.md")
-        self.assertIn("队列", side.parent.name)
-        self.assertTrue(side.with_name("设计.md").is_file())
-        self.assertIn("[查看设计](设计.md)", side.read_text(encoding="utf-8"))
-        self.assertIn("[设计](设计.md#重试)", side.read_text(encoding="utf-8"))
+        design = self.stored("docs/design/queue.md")
+        self.assertEqual(side.parent.name, "01-需求文档")
+        self.assertEqual(design.parent.name, "模块设计")
+        target = "../02-开发设计/模块设计/队列%20·%20设计.md"
+        self.assertIn(f"[查看设计]({target})", side.read_text(encoding="utf-8"))
+        self.assertIn(f"[设计]({target}#重试)", side.read_text(encoding="utf-8"))
         self.assertIn("../design/queue.md#重试", self.cli("read", side.relative_to(self.root).as_posix()))
-        self.assertIn("| 队列 |", (side.parent.parent / reading.CONTENTS).read_text(encoding="utf-8"))
+        self.assertIn("| 队列 |", (side.parent.parent / reading.PROJECT).read_text(encoding="utf-8"))
 
     def test_protect_manual_migration_edits(self):
         """被过滤的旧文档也需核对人工编辑，不能用移出规则绕过冲突。"""
@@ -108,23 +110,23 @@ class ReadingTests(unittest.TestCase):
     def test_versions(self):
         """同一来源的版本可按阅读偏好单列，不丢失检索能力。"""
         for version in ("旧版", "新版"):
-            self.write("docs/modules/cache.md", "# 缓存模块\n" + version)
+            self.write("docs/modules/cache.md", "# 缓存模块设计\n" + version)
             self.cli("archive", "docs", "--version", version, "--apply")
         self.cli("organize", "--prefer-version", "新版", "--apply")
-        self.assertIn("/90-版本参考/旧版/", self.cli("search", "缓存", "--version", "旧版"))
-        self.assertIn("/03-模块专题/", self.cli("search", "缓存", "--version", "新版"))
+        self.assertIn("/02-开发设计/版本参考/旧版/", self.cli("search", "缓存", "--version", "旧版"))
+        self.assertIn("/02-开发设计/模块设计/", self.cli("search", "缓存", "--version", "新版"))
         self.assertIn("不变 1", self.cli("archive", "docs", "--version", "新版", "--apply"))
         self.cli("verify")
 
     def test_filters_and_incremental_links(self):
         """筛选不误伤英文普通单词。补录、改标题和重写链接不改变代码和原文行号。"""
-        raw = ("# 缓存\n[查看](other.md#失效)\n[下载](outside.pdf)\n"
+        raw = ("# 缓存运维\n[查看](other.md#失效)\n[下载](outside.pdf)\n"
                "行内 \x60[例子](ignore.md)\x60\n\x60\x60\x60md\n[例子](ignore.md)\n\x60\x60\x60\n")
         self.write("docs/overview.md", raw)
         for name in ("latest.md", "preview.markdown", "contest.MD"):
-            self.write("docs/" + name, "# 普通文档 " + name)
+            self.write("docs/" + name, "# 操作手册 " + name)
         for name in ("test_run.md", "review.MD", "TESTS/setup.md", "API评审.md", "APIReview.md",
-                     "UserTestPlan.md", "自测报告.md", "质量单测.md", "CodeReviews/header.md",
+                     "UserTestReport.md", "自测报告.md", "质量单测.md", "CodeReviews/header.md",
                      "x-TEST.md", "tests.md", "img.jpg", "release.html", "test1.md", "Review2026.md"):
             self.write("docs/" + name, "# 不入库")
         self.write("docs/quality.md", "# 项目 Review 记录")
@@ -136,7 +138,7 @@ class ReadingTests(unittest.TestCase):
         self.write("docs/meta.md", "---\ntitle: '业务测试报告'\n---\n# 记录")
         self.write("docs/preview.markdown", "# 正式需求\n## 测试策略\n正文不应决定是否收录")
         self.cli("archive", "docs", "--apply")
-        self.assertEqual(len(library.load(self.root)["files"]), 4)
+        self.assertEqual(len(library.load(self.root)["files"]), 6)
         self.write("docs/other.md", "# 配置手册\n## 说明")
         self.cli("archive", "docs/other.md", "--apply")
         page = self.stored("docs/overview.md")
@@ -144,10 +146,10 @@ class ReadingTests(unittest.TestCase):
         self.assertIn("[查看](配置手册.md)", view)
         self.assertNotIn("outside.pdf", view)
         self.assertEqual(view.count("[例子](ignore.md)"), 2)
-        self.write("docs/other.md", "# 配置改名\n## 失效")
+        self.write("docs/other.md", "# 配置操作手册\n## 失效")
         self.cli("archive", "docs/other.md", "--apply")
         self.assertFalse((page.parent / "配置手册.md").exists())
-        self.assertIn("配置改名.md#失效", page.read_text(encoding="utf-8"))
+        self.assertIn("配置操作手册.md#失效", page.read_text(encoding="utf-8"))
         record = library.documents(library.load(self.root))[page.relative_to(self.root).as_posix()]
         self.assertEqual(reading.original(record, page.read_bytes()), raw.encode())
         self.cli("verify")
@@ -173,26 +175,26 @@ class ReadingTests(unittest.TestCase):
         self.write("docs/requirements/queue.md", "# 任务队列 · 需求")
         self.write("docs/design/queue.markdown", "# 任务队列 · 设计")
         self.cli("archive", "--version", "v1", "docs", "--apply")
-        self.assertIn("/02-模块需求与设计/", self.cli("search", "任务队列"))
+        self.assertIn("查看设计", self.stored("docs/requirements/queue.md").read_text(encoding="utf-8"))
         self.cli("archive", "--version", "v2", "docs/design", "--apply")
         self.cli("organize", "--prefer-version", "v2", "--apply")
         output = self.cli("search", "任务队列")
-        self.assertNotIn("/02-模块需求与设计/", output)
+        self.assertNotIn("查看设计", self.stored("docs/requirements/queue.md").read_text(encoding="utf-8"))
         self.assertIn("· v2 ·", output)
         self.assertIn("· v1 ·", output)
         self.cli("archive", "--version", "v3", "docs/requirements", "--apply")
         self.cli("organize", "--prefer-version", "v3", "--apply")
-        self.assertNotIn("/02-模块需求与设计/", self.cli("search", "任务队列"))
+        self.assertNotIn("模块需求与设计对照", (self.root / "项目/项目 A/00-项目索引.md").read_text(encoding="utf-8"))
         self.cli("verify")
 
     def test_shared_reuse(self):
         """批量导入复用完全相同的专题，不会把后续项目私有修改写入共享区。"""
-        self.write("docs/notes/db.md", "# 数据库\n共享原文")
+        self.write("docs/notes/db.md", "# 数据库设计\n共享原文")
         self.cli("archive", "docs/notes", "--topic", "数据库", "--apply")
         self.write("docs/intro.md", "# 使用说明")
         self.assertIn("不变 1", self.cli("archive", "docs", "--apply"))
         self.assertIn("匹配 1 份", self.cli("search", "数据库"))
-        self.write("docs/notes/db.md", "# 数据库\n项目私有备注")
+        self.write("docs/notes/db.md", "# 数据库设计\n项目私有备注")
         self.cli("archive", "docs", "--apply")
         self.assertIn("匹配 0 份", self.cli("search", "--topic", "数据库", "项目私有"))
         self.assertIn("匹配 1 份", self.cli("search", "--project-only", "项目私有"))

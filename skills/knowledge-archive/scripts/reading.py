@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote
 
+from categories import DESIGN, FOLDERS, PROCESS, REQUIREMENTS, design_kind, excluded, words
 from sources import component, digest, relative
 
 
@@ -14,15 +15,7 @@ HOME = "00-知识索引.md"
 PROJECT = "00-项目索引.md"
 TOPIC = "00-专题索引.md"
 CONTENTS = "00-目录.md"
-OVERVIEW = "01-项目概览"
-PAIRS = "02-模块需求与设计"
-MODULES = "03-模块专题"
-INTERFACES = "04-接口与集成"
-OPS = "05-部署与运维"
-DELIVERY = "06-发布与交付"
-PLANS = "07-方案与决策"
-OTHER = "08-使用指南"
-VERSIONS = "90-版本参考"
+VERSIONS = "版本参考"
 
 
 def label(value):
@@ -53,19 +46,8 @@ def display(info):
 
 
 def section(info):
-    """按用途归类。保留成套交付文档的顺序，避免把手册中的接口章节拆散。"""
-    path = "/" + info["source"].casefold()
-    if "/proposals/" in path or "/decisions/" in path:
-        return PLANS
-    if "/releases/" in path:
-        return DELIVERY
-    if path.endswith("/rules.md") or path.endswith("/configuration.md"):
-        return OPS
-    if "/modules/" in path and path.endswith("/readme.md") and not path.endswith("/modules/readme.md"):
-        return PAIRS
-    return {"需求": OVERVIEW, "设计": OVERVIEW, "架构": OVERVIEW, "模块": MODULES,
-            "接口": INTERFACES, "部署与运维": OPS, "发布与交付": DELIVERY,
-            "技术指南": OTHER}.get(info["category"], OVERVIEW)
+    """项目路径只取自五类目录，历史版本放在对应栏目下。"""
+    return FOLDERS[info["category"]]
 
 
 def pairs(files):
@@ -79,6 +61,8 @@ def pairs(files):
             continue
         prefix, kind, file = match.groups()
         side = "需求" if kind.casefold().startswith("require") or kind == "需求" else "设计"
+        if info["category"] != (REQUIREMENTS if side == "需求" else DESIGN):
+            continue
         stem = PurePosixPath(file).with_suffix("").as_posix()
         pair = (info["project"], info["version"], prefix, stem)
         lookup[pair].setdefault(side, []).append(key)
@@ -121,12 +105,12 @@ def arrange(files, preferred):
         info.pop("side", None)
         if not info["topic"]:
             group = section(info)
-            if key in history:
-                group = VERSIONS + "/" + component(info["version"])
-            elif key in paired:
+            if key in paired:
                 info["module"], info["side"] = paired[key]
-                group = PAIRS + "/" + info["module"]
-                title = info["side"]
+            if key in history:
+                group += "/" + VERSIONS + "/" + component(info["version"])
+            if info["category"] == DESIGN:
+                group += "/" + design_kind(info)
             root += "/" + group
         candidates[key] = root + "/" + title
 
@@ -189,14 +173,14 @@ def reading_order(item):
     return priority, display(item).casefold(), item["source"]
 
 
-def document_list(rows, page):
+def document_list(rows, page, level="##"):
     """一组笔记共有的版本仅标一次，混合来源按版本分段。"""
     sections = defaultdict(list)
     for info in rows:
         sections[info["version"]].append(info)
     lines = []
     for version, group in sorted(sections.items()):
-        lines.extend(["## " + escape(version), ""])
+        lines.extend([level + " " + escape(version), ""])
         for info in sorted(group, key=reading_order):
             lines.append("- " + link(display(info), info["path"], page))
         lines.append("")
@@ -204,30 +188,69 @@ def document_list(rows, page):
 
 
 def category_index(folder, group, rows):
-    """为每个栏目生成独立目录，需求与设计在一行中并列展示。"""
+    """按用途列出当前版本和历史版本。设计目录再按概要、详细、模块分组。"""
     page = folder + "/" + group + "/" + CONTENTS
     project = rows[0]["project"]
     lines = [link("返回 " + project, folder + "/" + PROJECT, page), ""]
-    modules = defaultdict(lambda: defaultdict(dict))
-    notes = []
-    for info in rows:
-        if "module" in info:
-            modules[info["version"]][info["module"]][info["side"]] = info
+    current, history = [], []
+    for item in rows:
+        if "/" + VERSIONS + "/" in item["path"]:
+            history.append(item)
         else:
-            notes.append(info)
-    for version, entries in sorted(modules.items()):
-        lines.extend(["## " + escape(version), ""])
-        for note in sorted(notes, key=reading_order):
-            if note["version"] == version:
-                lines.extend([link(display(note), note["path"], page), ""])
-        lines.extend(["| 模块 | 需求 | 设计 |", "| --- | --- | --- |"])
-        for name, sides in sorted(entries.items()):
-            req = link("需求", sides["需求"]["path"], page)
-            design = link("设计", sides["设计"]["path"], page)
-            lines.append(f"| {escape(name)} | {req} | {design} |")
-        lines.append("")
-    lines.extend(document_list([n for n in notes if n["version"] not in modules], page))
+            current.append(item)
+    if group == FOLDERS[DESIGN]:
+        for kind in ("概要设计", "详细设计", "模块设计"):
+            notes = [v for v in current if design_kind(v) == kind]
+            if notes:
+                lines.extend(["## " + kind, ""])
+                lines.extend(document_list(notes, page, "###"))
+    else:
+        lines.extend(document_list(current, page))
+    if history:
+        lines.extend(["## 版本参考", ""])
+        lines.extend(document_list(history, page, "###"))
     return page, page_bytes(project + " · " + group.split("-", 1)[1], "directory", lines)
+
+
+def paired_links(rows, page):
+    """在项目首页并列链接同版需求和设计，正文各自只保存一份。"""
+    modules = defaultdict(dict)
+    for item in rows:
+        if "module" in item:
+            modules[item["version"], item["module"]][item["side"]] = item["path"]
+    if not modules:
+        return []
+    lines = ["## 模块需求与设计对照", "", "| 模块 | 版本 | 需求 | 设计 |", "| --- | --- | --- | --- |"]
+    for (version, name), sides in sorted(modules.items()):
+        req = link("需求", sides["需求"], page)
+        design = link("设计", sides["设计"], page)
+        lines.append(f"| {escape(name)} | {escape(version)} | {req} | {design} |")
+    return lines + [""]
+
+
+def delivery_links(rows, page):
+    """按版本给出已核对的交付入口。多份手册共同说明同一事项时链接到各自的正文。"""
+    by_version = defaultdict(lambda: defaultdict(list))
+    for item in sorted(rows, key=reading_order):
+        if "/" + VERSIONS + "/" in item["path"]:
+            continue
+        for name in item.get("delivery", []):
+            by_version[item["version"]][name].append(item)
+    if not by_version:
+        return []
+    lines = ["## 按任务查阅", ""]
+    # 先列产品和使用入口，再列交付与研发参考，避免按字符排序时 CLI 总排在最前面。
+    order = {name: index for index, name in enumerate(
+        ("白皮书", "需求", "使用说明", "部署", "维护", "CLI", "API", "编译", "打包",
+         "概要设计", "详细设计", "模块设计", "测试验收"))}
+    for version, topics in sorted(by_version.items()):
+        lines.extend(["### " + escape(version), "", "| 查阅内容 | 文档 |", "| --- | --- |"])
+        for name in sorted(topics, key=lambda key: (order.get(key, len(order)), key)):
+            docs = topics[name]
+            links = " · ".join(link(display(doc), doc["path"], page) for doc in docs)
+            lines.append(f"| {escape(name)} | {links} |")
+        lines.append("")
+    return lines
 
 
 def indexes(files):
@@ -255,9 +278,10 @@ def indexes(files):
                 # 让总览、配置和接口的常用入口可以直接打开，避免重复翻目录。
                 entry_names = ("requirements", "architecture", "design", "configuration", "cli", "api")
                 entrypoints = {PurePosixPath(i["source"]).stem.casefold(): i for i in rows
-                               if i["path"].split("/")[2] != VERSIONS}
+                               if "/" + VERSIONS + "/" not in i["path"]}
                 links = [link(display(entrypoints[stem]), entrypoints[stem]["path"], page)
-                         for stem in entry_names if stem in entrypoints]
+                         for stem in entry_names if stem in entrypoints and not entrypoints[stem].get("delivery")]
+                lines.extend(delivery_links(rows, page))
                 if links:
                     lines.extend(["## 常用文档", "", " · ".join(links), ""])
                 lines.extend(["## 阅读目录", "", "| 栏目 | 内容 |", "| --- | --- |"])
@@ -266,12 +290,10 @@ def indexes(files):
                     title = group.split("-", 1)[1]
                     path, body = category_index(folder, group, items)
                     result[path] = body
-                    pairs_count = sum(item.get("side") == "需求" for item in items)
-                    about = f"{pairs_count} 个模块的需求与设计对照" if pairs_count else f"{len(items)} 篇"
-                    lines.append(f"| {link(title, path, page)} | {about} |")
-                    if group in (OVERVIEW, PAIRS, OPS, DELIVERY):
-                        shortcuts.append(link(title, path, HOME))
+                    lines.append(f"| {link(title, path, page)} | {len(items)} 篇 |")
+                    shortcuts.append(link(title, path, HOME))
                 lines.append("")
+                lines.extend(paired_links(rows, page))
                 home.append(f"- **{link(name, page, HOME)}**" + ("　" + " · ".join(shortcuts) if shortcuts else ""))
                 related = sorted({(v["topic"], landing(v)) for v in files.values()
                                   if v["project"] == name and v["topic"]})
@@ -319,12 +341,14 @@ def references(files, bodies):
     return targets, headings, paired
 
 
-def convert_link(match, info, targets):
+def convert_link(match, info, targets, checked=False):
     """重定位文档链接。未入库的附件与代码只保留可见文字，避免产生失效入口。"""
     token = match[0]
     if match["code"]:
         return token
     dest = match["dest"].strip()
+    if checked and re.match(r"^(?:file:|[a-z]:[/\\])", dest.strip("<>"), re.I):
+        raise ValueError(f'{info["source"]} 引用了本机文件，请改用读者可访问的说明')
     if re.match(r"^(?:[a-z][a-z0-9+.-]*:|#|//)", dest, re.I):
         return token
     name, sep, fragment = dest.partition("#")
@@ -333,7 +357,17 @@ def convert_link(match, info, targets):
     documents, headings, _ = targets
     versions = documents.get((info["project"], info["topic"], original), {})
     resolved = versions.get(info["version"])
-    if not resolved:
+    if checked and not resolved:
+        # 项目原有的目录和过程记录可能不会入库。提醒检查必要信息，避免为了链接而引入杂项。
+        path = PurePosixPath(target)
+        if path.suffix.lower() in {".md", ".markdown"}:
+            if path.stem.lower() in {"readme", "index"} or excluded(original) or PROCESS.search(words(original)):
+                print("核对未收录引用", info["source"], target)
+            else:
+                raise ValueError(f'{info["source"]} 缺少同版本的文档 {original}，请补齐或在正文中说明必要信息')
+        else:
+            print("核对仓库附件", info["source"], target)
+    if not resolved and "delivery" not in info:
         # 工作区总览可以指向主读版本，多个同名候选无法消歧时保留原文标签。
         active = [path for path in versions.values() if "/" + VERSIONS + "/" not in path]
         if len(active) == 1:
@@ -341,12 +375,14 @@ def convert_link(match, info, targets):
     if not resolved:
         return match["text"] or PurePosixPath(target).name
     if fragment and anchor(fragment) not in headings[resolved]:
+        if checked:
+            print("核对章节", info["source"], original, fragment)
         sep, fragment = "", ""
     rel = posixpath.relpath(resolved, posixpath.dirname(info["path"]))
     return match["image"] + "[" + match["text"] + "](" + url(rel) + sep + fragment + ")"
 
 
-def render(info, body, targets):
+def render(info, body, targets, checked=False):
     """生成阅读副本并记录可逆的链接改动。后续可重排目录，read 仍能按源行号定位。"""
     text = body.decode("utf-8")
     edits = []
@@ -366,7 +402,7 @@ def render(info, body, targets):
             continue
         start = 0
         for match in INLINE.finditer(line):
-            replacement = convert_link(match, info, targets)
+            replacement = convert_link(match, info, targets, checked)
             if replacement == match[0]:
                 continue
             prefix = line[start:match.start()]

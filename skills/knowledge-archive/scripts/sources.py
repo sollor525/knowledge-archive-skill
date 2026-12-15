@@ -7,15 +7,12 @@ import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 
+from categories import canonical, classify, excluded
 
-# 只收 Markdown 笔记。按英文单词边界匹配，避免误伤 overview、preview 和 latest。
+
 DOCUMENTS = {".md", ".markdown"}
-CAMEL_WORDS = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-EXCLUDED = re.compile(
-    r"(?<![a-z])(?:reviews?|reviewing|audits?|tests?|testing|testcases?|testplans?|"
-    r"unittests?|testreports?|testdata|pytest)(?![a-z])|"
-    r"评审|审查|审计|复查|核对报告|测试|自测|单测|回归报告|回归用例", re.I
-)
+
+
 RESERVED = re.compile(r"(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)")
 # 只拦截可明确识别的敏感格式，报错时不输出命中内容。
 SENSITIVE = re.compile(
@@ -119,10 +116,8 @@ def revision(repo, ref=None):
 
 
 def eligible(name, title=""):
-    """按来源路径和文档标题筛选。普通英文、混合大小写与驼峰命名都要检查。"""
-    words = name + " " + title
-    return (PurePosixPath(name).suffix.lower() in DOCUMENTS and not EXCLUDED.search(words)
-            and not EXCLUDED.search(CAMEL_WORDS.sub(" ", words)))
+    """排除非 Markdown、评审及明确的结果文件。测试目录留到读取文档后分类。"""
+    return PurePosixPath(name).suffix.lower() in DOCUMENTS and not excluded(name) and not excluded(title)
 
 
 def disk_files(repo, name):
@@ -140,7 +135,7 @@ def disk_files(repo, name):
         raise error
 
     for base, dirs, files in os.walk(path, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not EXCLUDED.search(d))
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not excluded(d))
         for item in dirs + sorted(files):
             if item.startswith("."):
                 continue
@@ -217,30 +212,8 @@ def title_of(name, data):
     return title or yaml_title or PurePosixPath(name).stem
 
 
-def classify(name, title):
-    """从文件路径与标题推断类别，调用方可显式指定更合适的分类。"""
-    path = name.casefold()
-    checks = (
-        ("发布与交付", ("releases/", "delivery", "交付手册", "发布说明")),
-        ("需求", ("requirements", "需求", "产品规格", "prd.")),
-        ("设计", ("design", "architecture", "架构", "设计", "decisions/")),
-        ("部署与运维", ("deploy", "install", "configuration", "operation", "build_system",
-                    "部署", "安装", "运维", "构建", "runbook")),
-        ("部署与运维", ("故障", "复盘", "postmortem")),
-        ("模块", ("modules/", "模块")),
-        ("接口", ("api", "cli.", "reference/", "backend", "接口")),
-        ("设计", ("performance", "性能")),
-        ("技术指南", ("guides/", "guide.", "教程", "指南")),
-    )
-    for text in (path, title.casefold()):
-        for group, keys in checks:
-            if any(key in text for key in keys):
-                return group
-    return "其他资料"
-
-
-def collect(repo, project, paths, ref, version, topic, category):
-    """准备本批原件及元数据。按来源去重，发现同名冲突时整批停止。"""
+def collect(repo, project, paths, ref, version, topic, category, skipped=None, previous=None, allow_empty=False):
+    """按五类或指定专题收集原件，记录未能确认用途的文件。重名冲突中止整批。"""
     label, commit = revision(repo, ref)
     if topic:
         prefix = "技术知识/" + component(topic)
@@ -249,7 +222,7 @@ def collect(repo, project, paths, ref, version, topic, category):
     if version:
         component(version)
     if category:
-        component(category)
+        category = component(category) if topic else canonical(category)
     if ref and topic and not version:
         raise ValueError("从 Git 归档公共专题时请用 --version 指定版本目录")
     if not paths:
@@ -261,8 +234,6 @@ def collect(repo, project, paths, ref, version, topic, category):
         files = git_files(repo, name, commit) if ref else disk_files(repo, name)
         for key, data in files:
             title = title_of(key, data)
-            if not eligible(key, title):
-                continue
             edition = version or label.replace("/", "／")
             if not topic and not version and not ref and (commit or label != "工作区"):
                 # 未跟踪的资料可能由其他分支留下，不能直接视为当前版本交付物。
@@ -270,13 +241,23 @@ def collect(repo, project, paths, ref, version, topic, category):
                     edition = "工作区"
             folder = prefix if topic and not version else prefix + "/" + component(edition)
             target = relative(folder + "/" + key)
+            # 指定分类只影响本次选定资料。已有人工选择仅在相同来源和版本中继承。
+            old = (previous or {}).get(target, {})
+            choice = category or (old.get("override") if old.get("workspace") == identity else None)
+            kind = (choice or "技术指南") if topic else classify(key, title, data, choice)
+            if not kind or not eligible(key, title):
+                if skipped is not None:
+                    skipped.add(key)
+                continue
             info = dict(project=project, topic=topic or "", version=edition, source=key,
                         workspace=identity,
-                        category=category or classify(key, title), title=title, branch=label,
+                        category=kind, title=title, branch=label,
                         commit=commit, origin="Git" if ref else "工作区", sha256=digest(data))
+            if choice and not topic and kind == choice:
+                info["override"] = choice
             if target in prepared and prepared[target][0] != info:
                 raise ValueError(f"同一路径对应了不同来源 {target}")
             prepared[target] = info, data
-    if not prepared:
-        raise ValueError("没有符合条件的 Markdown 文档")
+    if not prepared and not allow_empty:
+        raise ValueError("没有符合条件的 Markdown 文档。项目仅收正式需求、开发设计、测试验收、接口与集成、部署与运维")
     return prepared

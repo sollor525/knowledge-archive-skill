@@ -81,8 +81,8 @@ class ArchiveTests(unittest.TestCase):
     def test_scope_shared_and_multiple_projects(self):
         """普通目录按项目隔离，专题可共享，跨项目查询必须主动扩大范围。"""
         other = self.base / "第二个项目"
-        self.write("docs/a.md", "# 第一份记录\n第一项目私有内容")
-        self.write("docs/a.md", "# 第二份记录\n第二项目私有内容", other)
+        self.write("docs/design/a.md", "# 第一份记录\n第一项目私有内容")
+        self.write("docs/design/a.md", "# 第二份记录\n第二项目私有内容", other)
         self.write("guide/db.md", "# 索引原理\n共同知识")
         self.cli("archive", "docs", "--apply")
         self.cli("archive", "guide", "--topic", "数据库", "--apply")
@@ -99,8 +99,8 @@ class ArchiveTests(unittest.TestCase):
     def test_alias_and_same_basename(self):
         """不同目录的同名项目不会混用，个人别名和自动归档偏好只对绑定目录有效。"""
         other = self.base / "two" / self.repo.name
-        self.write("docs/a.md", "# 原项目")
-        self.write("docs/a.md", "# 同名另一个项目", other)
+        self.write("docs/design/a.md", "# 原项目")
+        self.write("docs/design/a.md", "# 同名另一个项目", other)
         self.cli("archive", "docs", "--apply")
         self.assertIn("同名项目", self.cli("archive", "docs", "--apply", cwd=other, fail=True))
         self.cli("search", cwd=other, fail=True)
@@ -114,16 +114,16 @@ class ArchiveTests(unittest.TestCase):
 
     def test_manual_edits_and_index_conflicts(self):
         """发现人工批注、未管理文件或手改索引时，整批预检停止。"""
-        self.write("docs/b.md", "# 原始")
+        self.write("docs/design/b.md", "# 原始")
         self.cli("archive", "docs", "--apply")
-        self.write("docs/a.md", "# 另一个")
-        current = self.stored("docs/b.md")
+        self.write("docs/design/a.md", "# 另一个")
+        current = self.stored("docs/design/b.md")
         original = current.read_bytes()
         added = current.parent / "另一个.md"
         current.write_bytes(b"hand note")
         self.cli("archive", "docs", "--apply", fail=True)
         self.assertFalse(added.exists())
-        self.assertEqual(self.stored("docs/b.md").read_bytes(), b"hand note")
+        self.assertEqual(self.stored("docs/design/b.md").read_bytes(), b"hand note")
         self.cli("verify", fail=True)
         self.assertIn("摘要不一致", self.cli("read", current.relative_to(self.root).as_posix()))
         current.write_bytes(original)
@@ -131,13 +131,13 @@ class ArchiveTests(unittest.TestCase):
         self.cli("archive", "docs", "--apply", fail=True)
         self.assertEqual(added.read_bytes(), b"unmanaged")
         (self.root / library.HOME).write_bytes(b"private index")
-        self.cli("archive", "docs/b.md", "--apply", fail=True)
+        self.cli("archive", "docs/design/b.md", "--apply", fail=True)
         self.assertEqual((self.root / library.HOME).read_bytes(), b"private index")
 
     def test_markdown_only_and_relative_links(self):
         """过滤附件与测试报告，保留正文和外链。标题特殊字符不能破坏索引。"""
-        self.write("notes/例子 (一)#.md", "# 示例 [笔记]\n[源码](sample.c)\n[另一份](other.md)")
-        self.write("notes/other.md", "# 配置 (二)\n[外部](https://example.org/document.pdf)")
+        self.write("notes/例子 (一)#.md", "# 示例设计 [笔记]\n[源码](sample.c)\n[另一份](other.md)")
+        self.write("notes/other.md", "# 配置手册 (二)\n[外部](https://example.org/document.pdf)")
         for name in ("sample.c", "sample.pdf", "list.csv", ".hidden.md", "sample.zip",
                      "testing.md", "tests/README.md", "复查报告.md", "x_rEvIeW.md"):
             self.write("notes/" + name, "# 此文件不应归档")
@@ -146,7 +146,7 @@ class ArchiveTests(unittest.TestCase):
         self.cli("archive", "notes/sample.c", "--apply", fail=True)
         self.cli("archive", "notes/sample.pdf", "--apply", fail=True)
         self.cli("archive", "notes/other.md", "--topic", "样例", "--apply")
-        self.assertEqual(len(library.load(self.root)["files"]), 3)
+        self.assertEqual(len(library.load(self.root)["files"]), 4)
         self.assertIn("匹配 0 份", self.cli("search", "此文件不应归档"))
         for page in self.root.rglob("*.md"):
             text = page.read_text(encoding="utf-8")
@@ -157,7 +157,7 @@ class ArchiveTests(unittest.TestCase):
 
     def test_sensitive_or_bad_inputs(self):
         """拒绝包含明显凭据、非法路径、保留设备名及错误文件类型的输入。"""
-        self.write("docs/a.md", "# 文件\npassword=" + "x" * 22)
+        self.write("docs/design/a.md", "# 文件\npassword=" + "x" * 22)
         self.write("data.pcap", "test")
         result = self.cli("archive", "docs", "--apply", fail=True)
         self.assertNotIn("x" * 22, result)
@@ -172,13 +172,13 @@ class ArchiveTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "创建符号链接可能需要额外系统权限")
     def test_links_case_and_catalog(self):
         """拒绝链接、Windows 文件名冲突和损坏的知识库清单。"""
-        self.write("docs/A.md", "one")
-        link = self.repo / "docs/b.md"
+        self.write("docs/design/A.md", "one")
+        link = self.repo / "docs/design/b.md"
         link.symlink_to(self.config)
         self.cli("archive", "docs", fail=True)
         link.unlink()
         with self.assertRaises(ValueError):
-            library.check_names(["docs/A.md", "docs/a.md"])
+            library.check_names(["docs/design/A.md", "docs/design/a.md"])
         self.root.mkdir()
         (self.root / "项目").symlink_to(self.repo, target_is_directory=True)
         self.cli("archive", "docs", "--apply", fail=True)
@@ -204,12 +204,12 @@ class ArchiveTests(unittest.TestCase):
 
     def test_lock_and_rollback(self):
         """互斥写入，模拟发布清单前失败并校验旧原件和清单完全恢复。"""
-        self.write("docs/a.md", "old")
+        self.write("docs/design/a.md", "old")
         self.cli("archive", "docs", "--apply")
         with library.locked(self.root):
             self.cli("archive", "docs", "--apply", fail=True)
-        self.write("docs/a.md", "new")
-        self.write("docs/b.md", "created")
+        self.write("docs/design/a.md", "new")
+        self.write("docs/design/b.md", "created")
         docs = sources.collect(self.repo, self.repo.name, ["docs"], None, None, None, None)
         old = library.load(self.root)
         new, changes, _ = library.prepare(self.root, old, docs)
@@ -226,8 +226,8 @@ class ArchiveTests(unittest.TestCase):
                 library.commit(self.root, old, new, changes)
         self.assertEqual(library.load(self.root), old)
         self.assertEqual(reading.original(next(iter(old["files"].values())),
-                                          self.stored("docs/a.md").read_bytes()), b"old")
-        self.assertFalse((self.stored("docs/a.md").parent / "b.md").exists())
+                                          self.stored("docs/design/a.md").read_bytes()), b"old")
+        self.assertFalse((self.stored("docs/design/a.md").parent / "b.md").exists())
         self.cli("verify")
 
     @unittest.skipUnless(shutil.which("git"), "需要本地 Git")
@@ -248,7 +248,7 @@ class ArchiveTests(unittest.TestCase):
         git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-m", "test")
         git("branch", "feature/one")
         self.write("docs/deploy/setup.md", "# 离线安装\n未提交版本")
-        self.write("docs/new.md", "补充文档")
+        self.write("docs/design/new.md", "补充文档")
         before = git("status", "--porcelain")
         self.cli("archive", "--ref", "feature/one", "docs", "--apply", cwd=source.parent)
         self.cli("archive", "docs", "--apply")
@@ -259,10 +259,10 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("未提交版本", self.cli("search", "未提交版本", "--version", "main"))
         self.assertIn("补充文档", self.cli("search", "补充文档", "--version", "工作区"))
         self.assertIn("离线安装", self.cli("search", "--category", "部署"))
-        git("add", "docs/new.md")
+        git("add", "docs/design/new.md")
         git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-m", "docs")
-        self.write("docs/new.md", "补充文档已更新")
-        self.assertIn("更新 1", self.cli("archive", "docs/new.md", "--apply"))
+        self.write("docs/design/new.md", "补充文档已更新")
+        self.assertIn("更新 1", self.cli("archive", "docs/design/new.md", "--apply"))
         self.assertIn("匹配 1 份", self.cli("search", "补充文档"))
         self.assertIn("补充文档已更新", self.cli("search", "补充文档", "--version", "工作区"))
         self.cli("verify")
