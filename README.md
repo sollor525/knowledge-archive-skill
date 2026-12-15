@@ -1,12 +1,23 @@
 # knowledge-archive-skill
 
-维护按项目和版本组织的长期知识库。读者从项目首页就能了解产品、查阅设计、编译部署、完成日常操作或对接 API，无需翻找开发聊天记录和临时文件。项目同步时，Codex 先核对适用的交付内容，在源项目补齐缺失或过时的文档，验证后再归档。知识库可以用 Obsidian 或普通 Markdown 阅读器打开，也能用命令行检索。
+本仓库提供两个可以单独使用的 Codex 技能。一个负责把项目文档写到读者能够使用的程度，另一个负责把核实过的交付材料按项目和版本整理成长期知识库。
 
-示例用法
+| 用途 | 入口 | 交付结果 |
+| --- | --- | --- |
+| 编写、补全、重构或只读评审 | [`$project-docs`](skills/project-docs/SKILL.md) | 源项目中的正式文档，或带有章节位置和依据的评审意见 |
+| 查询、同步与整理知识库 | [`$knowledge-archive`](skills/knowledge-archive/SKILL.md) | 可用 Obsidian 或普通 Markdown 阅读器查阅的文档库，支持命令行检索 |
+
+## 调用示例
+
+> 使用 $project-docs 把报表模块的功能简介补成设计文档。请结合当前版本解释重复提交、队列满和服务重启时会发生什么。
+
+> 使用 $project-docs 对照 v1 和 v2 两个发布版本，更新使用手册和升级说明，保留旧版本仍需使用的入口。
+
+> 使用 $project-docs 只读评审本版交付手册。按影响列出读者无法完成的任务、章节位置和判断依据。
 
 > 使用 $knowledge-archive 查一下当前项目消息队列的重试要求，列出原文位置，再核对当前实现。
 
-> 使用 $knowledge-archive 刷新当前项目知识库。按本版实际交付能力补齐手册，确认使用者只拿到知识库和发行包就能完成安装与首次使用。
+> 使用 $project-docs 核实本版交付能力并补齐手册，完成后使用 $knowledge-archive 同步到项目知识库。确认读者只拿到知识库和发行包就能完成安装与首次使用。
 
 ## 安装
 
@@ -15,13 +26,48 @@
 ```bash
 skills_dir="${CODEX_HOME:-$HOME/.codex}/skills"
 mkdir -p "$skills_dir"
-ln -s "$PWD/skills/knowledge-archive" "$skills_dir/knowledge-archive"
+for skill in project-docs knowledge-archive
+do
+    if [ ! -e "$skills_dir/$skill" ] && [ ! -L "$skills_dir/$skill" ]
+    then
+        ln -s "$PWD/skills/$skill" "$skills_dir/$skill"
+    fi
+done
 KB="$skills_dir/knowledge-archive/scripts/kb.py"
 ```
 
-也可以直接把 `skills/knowledge-archive` 文件夹复制到个人 Skill 目录。保留目录中的 `SKILL.md`、`agents/`、`references/` 和 `scripts/`。打开新的 Codex 会话后可调用 `$knowledge-archive`。脚本可以独立运行。
+上面的命令保留已安装的同名目录或链接。也可以只将 `skills/project-docs` 或 `skills/knowledge-archive` 完整复制到个人技能目录。打开新的 Codex 会话后即可调用。仅写作和评审时无需配置知识库。
 
-## 个人配置
+## 项目文档编写规范
+
+先按[文档组织和格式](skills/project-docs/references/structure.md)确定读者、版本、入口和篇章关系，再按任务选择具体规范。
+
+| 文档 | 主要检查内容 |
+| --- | --- |
+| [产品白皮书和需求](skills/project-docs/references/product.md) | 能力边界、约束、业务场景和可判定的验收条件 |
+| [概要、详细及模块设计](skills/project-docs/references/design.md) | 设计依据、对象归属、状态、容量、异常与恢复。参见[完整模块示例](skills/project-docs/references/module-example.md) |
+| [测试、验收和项目记录](skills/project-docs/references/acceptance.md) | 覆盖、方法、预期、证据和结论。区分交付材料与开发过程记录 |
+| [接口和命令参考](skills/project-docs/references/interfaces.md) | API、协议、SDK、配置、CLI 的调用条件、输入输出与失败语义 |
+| [编译、打包、部署、运维及使用](skills/project-docs/references/guides.md) | 按平台和角色从准备材料到验证结果、处理失败与回退 |
+
+### 按变更更新与复核
+
+[版本取证与复核方法](skills/project-docs/references/revision.md)区分主题、工作区、分支和发布版本。核对时，先逐项检查现有说法，再从本版可用功能反查遗漏，最后沿读者入口验证结果。这一做法参考了 OpenAI 的 [docs-sync](https://github.com/openai/openai-agents-js/blob/main/.agents/skills/docs-sync/SKILL.md) 和 Microsoft 的 [doc-writer](https://github.com/microsoft/vscode-docs/blob/main/.github/skills/doc-writer/SKILL.md)。
+
+[同一主题的四种写法](skills/project-docs/references/structure.md#同一个主题四种读者任务)参考了 GitHub 的 [documentation-writer](https://github.com/github/awesome-copilot/blob/main/skills/documentation-writer/SKILL.md)。[架构说明](skills/project-docs/references/design.md#怎样让架构说明可用于开发)借鉴 [document-architecture](https://github.com/soderlind/skills/blob/main/skills/document-architecture/SKILL.md) 对系统边界和关键约束的检查。[独立阅读检查](skills/project-docs/references/revision.md#只给读者交付物再读一遍)参考 Anthropic 的 [doc-coauthoring](https://github.com/anthropics/skills/blob/main/skills/doc-coauthoring/SKILL.md)。这些技能供了解编写方法，使用本仓库时无需另行安装。
+
+### 检查文档链接和导航
+
+在要检查的项目根目录运行以下命令。这里沿用安装步骤定义的 `skills_dir`，按实际情况替换文档路径。
+
+```bash
+python3 -B "$skills_dir/project-docs/scripts/check_docs.py" README.md docs
+python3 -B "$skills_dir/project-docs/scripts/check_docs.py" --entry README.md docs
+```
+
+第一条只读检查 Markdown 的行内链接、同页定义的引用式链接、常见标题锚点和代码围栏。第二条还会列出从首页沿所选文档无法到达的页面。多入口、站点侧栏与检查范围的处理方法见[检查结果判读](skills/project-docs/references/revision.md#用脚本复核文档入口)。
+
+## 知识库个人配置
 
 在用户主目录创建 `~/.config/knowledge-archive/config.json`，填写自己的路径。只需要 `root`。下例同时演示如何给两个同名工程设置别名，并仅为其中一个启用任务内自动归档。
 
@@ -181,4 +227,4 @@ python3 "$KB" --project 订单服务 organize --prefer-version v2 --apply
 python3 -B -m unittest discover -s tests -v
 ```
 
-测试在临时目录构造多项目、Git 快照和旧版库，覆盖五类筛选、交付缺项与补写后发布、任务导航、测试与单次结果的区分、关联阅读、增量更新、原文恢复、用户文件保护及失败回退。
+测试覆盖编写规范的内部链接和 Markdown 检查工具，并在临时目录构造多项目、Git 快照和旧版库，覆盖五类筛选、交付缺项与补写后发布、任务导航、测试与单次结果的区分、关联阅读、增量更新、原文恢复、用户文件保护及失败回退。
