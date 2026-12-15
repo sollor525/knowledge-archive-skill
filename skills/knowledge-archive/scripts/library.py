@@ -1,21 +1,22 @@
 """管理原件清单、可点击的 Markdown 索引以及带冲突保护的本地写入。"""
 
+import errno
 import json
 import os
 import re
 import tempfile
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
-from urllib.parse import quote
+from pathlib import Path, PurePosixPath
 
-from sources import component, digest, relative, safe_path
+import reading
+from sources import classify, component, digest, eligible, relative, safe_path, title_of
 
 
-HOME = "00-知识索引.md"
+HOME = reading.HOME
 META = ".knowledge-archive"
 CATALOG = "catalog.json"
 
@@ -33,12 +34,18 @@ def load(root):
     """读取并检查清单。首次使用时允许空库，损坏或不兼容的清单不能覆盖。"""
     path = metadata(root) / CATALOG
     if not path.exists():
-        return {"format": 1, "files": {}, "indexes": {}}
+        return {"format": 2, "files": {}, "indexes": {}, "preferred": {}}
     data = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(data, dict) or data.get("format") != 1
+    if (not isinstance(data, dict) or data.get("format") not in (1, 2)
             or not isinstance(data.get("files"), dict)
             or not isinstance(data.get("indexes"), dict)):
         raise ValueError(f"清单损坏或版本不兼容 {path}")
+    preferred = data.get("preferred", {})
+    if not isinstance(preferred, dict):
+        raise ValueError("主读版本格式错误")
+    for project, version in preferred.items():
+        component(project)
+        component(version)
     fields = {"title", "category", "source", "project", "topic", "version",
               "origin", "branch", "commit", "sha256", "updated", "workspace"}
     for key, info in data["files"].items():
@@ -54,24 +61,19 @@ def load(root):
             valid.add(base + "/" + source)
         if key not in valid or key != relative(key):
             raise ValueError(f"清单路径与来源不一致 {key}")
+        if data["format"] == 2:
+            path = relative(info.get("path"))
+            if (path != info["path"] or not path.startswith(base + "/") or not path.endswith(".md")
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(info.get("saved", "")))
+                    or not isinstance(info.get("edits"), list)):
+                raise ValueError(f"阅读副本记录无效 {key}")
+        elif set(info) - fields:
+            raise ValueError(f"旧版记录中存在未知字段 {key}")
     for key, checksum in data["indexes"].items():
         if (relative(key) != key or not re.fullmatch(r"[0-9a-f]{64}", str(checksum))
-                or not re.fullmatch(r"00-知识索引\.md|项目/[^/]+/00-项目索引\.md|技术知识/[^/]+/00-专题索引\.md", key)):
+                or not re.fullmatch(r"00-知识索引\.md|项目/[^/]+/(?:00-项目索引|[^/]+/00-目录)\.md|技术知识/[^/]+/00-专题索引\.md", key)):
             raise ValueError(f"索引记录无效 {key}")
     return data
-
-
-def escape(text):
-    """避免标题中的括号、链接、换行或 HTML 改变生成索引的结构。"""
-    plain = " ".join(text.split()).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return re.sub(r"([\\\[\]*_~\x60|])", r"\\\1", plain)
-
-
-def link(label, target):
-    """生成跨平台相对链接，保留可读的中文目录并转义 Markdown 特殊字符。"""
-    return "[" + escape(label) + "](" + re.sub(
-        r"[\s()\[\]#%?<>]", lambda match: quote(match.group(0)), target
-    ) + ")"
 
 
 def source_label(info):
@@ -82,58 +84,6 @@ def source_label(info):
     if stamp:
         return f'工作区，基线 {info["branch"]} @ {stamp}'
     return "工作区"
-
-
-def indexes(files):
-    """按项目或共享专题建导航。索引只链接原件，不改原文件和文中的相对路径。"""
-    if not files:
-        return {}
-    grouped = defaultdict(list)
-    for key, info in sorted(files.items()):
-        scope, name, rest = key.split("/", 2)
-        grouped[(scope, name)].append((rest, info))
-
-    output = {}
-    home = ["---", "tags: [knowledge/index]", "---", "", "# 知识索引", "",
-            f"已归档 {len(files)} 份文档和附件。按项目查版本，按专题查可复用的技术经验。", ""]
-    relations = defaultdict(set)
-    for info in files.values():
-        if info["topic"] and ("项目", info["project"]) in grouped:
-            relations["项目", info["project"]].add(("技术知识", info["topic"], "00-专题索引.md"))
-            relations["技术知识", info["topic"]].add(("项目", info["project"], "00-项目索引.md"))
-    for scope in ("项目", "技术知识"):
-        sections = [(name, rows) for (kind, name), rows in grouped.items() if kind == scope]
-        if not sections:
-            continue
-        home.extend(["## " + scope, ""])
-        for name, rows in sections:
-            page = "00-项目索引.md" if scope == "项目" else "00-专题索引.md"
-            index_path = f"{scope}/{name}/{page}"
-            home.append(f"- {link(name, index_path)} · {len(rows)} 份")
-            tag = "project" if scope == "项目" else "topic"
-            lines = ["---", f"tags: [knowledge/{tag}]", "---", "", "# " + escape(name), "",
-                     link("返回知识索引", "../../" + HOME), "",
-                     "原件按来源目录保留。工作区的提交号仅标明当时的代码基线。", ""]
-            related = sorted(relations[scope, name])
-            if related:
-                lines.extend(["关联资料 · " + " · ".join(
-                    link(other, f"../../{kind}/{other}/{index}") for kind, other, index in related
-                ), ""])
-            groups = defaultdict(list)
-            for rest, info in rows:
-                groups[info["category"]].append((rest, info))
-            lines.extend([" · ".join(link(g, "#" + g).replace("(%23", "(#", 1)
-                                      for g in sorted(groups)), ""])
-            for group in sorted(groups):
-                lines.extend(["## " + escape(group), ""])
-                for rest, info in sorted(groups[group], key=lambda row: (row[1]["version"], row[0])):
-                    details = f'{info["version"]} · {source_label(info)} · {info["updated"][:10]}'
-                    lines.append(f'- {link(info["title"], rest)} · {escape(details)}')
-                lines.append("")
-            output[index_path] = "\n".join(lines).encode()
-        home.append("")
-    output[HOME] = "\n".join(home).encode()
-    return output
 
 
 def check_names(keys):
@@ -158,43 +108,6 @@ def existing(path):
     if not path.is_file():
         raise ValueError(f"预期为文件 {path}")
     return path.read_bytes()
-
-
-def prepare(root, catalog, incoming):
-    """先核对全部目标，再生成写入计划。人工编辑、同名抢占和跨项目覆盖均拒绝。"""
-    files = catalog["files"].copy()
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    counts = Counter()
-    changes = {}
-    for key, (info, body) in sorted(incoming.items()):
-        prior = files.get(key)
-        if prior and any(prior[k] != info[k] for k in ("source", "project", "topic")):
-            raise ValueError(f"其他来源已占用该位置 {key}")
-        path = safe_path(root, key)
-        old = existing(path)
-        if old is not None and (not prior or digest(old) != prior["sha256"]):
-            raise ValueError(f"目标已有手工内容或修改，请先保留批注并核对 {key}")
-        if (prior and old == body and prior["category"] == info["category"]
-                and prior["version"] == info["version"]):
-            counts["不变"] += 1
-            continue
-        files[key] = dict(info, updated=stamp)
-        if old != body:
-            changes[key] = (old, body)
-        counts["更新" if prior else "新增"] += 1
-
-    pages = indexes(files)
-    check_names([*files, *pages])
-    page_hashes = {}
-    for key, body in pages.items():
-        old = existing(safe_path(root, key))
-        if old is not None and digest(old) != catalog["indexes"].get(key):
-            raise ValueError(f"索引有手工内容，请先移到独立笔记 {key}")
-        if old != body:
-            changes[key] = (old, body)
-        page_hashes[key] = digest(body)
-    updated = {"format": 1, "files": files, "indexes": page_hashes}
-    return updated, changes, counts
 
 
 @contextmanager
@@ -243,7 +156,13 @@ def commit(root, old_catalog, updated, changes):
     try:
         for key, (old, body) in changes.items():
             dest = safe_path(root, key)
-            replace(dest, old, body)
+            if body is None:
+                # 仅处理清单登记且在预检后仍未变动的旧路径，先写好新副本再移除旧副本。
+                if old is None or existing(dest) != old:
+                    raise ValueError(f"旧文档在预检后发生变化 {key}")
+                dest.unlink()
+            else:
+                replace(dest, old, body)
             written.append((key, old, body))
         if updated != old_catalog:
             payload = json.dumps(updated, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
@@ -265,23 +184,131 @@ def commit(root, old_catalog, updated, changes):
             raise ValueError(f"{error}，下列回退失败 {failures}") from error
         raise
 
+    # 只尝试移除本批迁出的空目录。Obsidian 配置、手写笔记等未登记内容保持原样。
+    parents = {p for key, _, body in written if body is None
+               for p in PurePosixPath(key).parents if p.parts}
+    for folder in sorted(parents, key=lambda part: -len(part.parts)):
+        try:
+            safe_path(root, folder.as_posix()).rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                raise OSError(f"清单已更新，但空目录未能清理 {folder}") from error
 
-def verify(root, catalog):
-    """检查清单、原件摘要和索引内容，返回全部异常路径。"""
-    files = catalog["files"]
-    pages = indexes(files)
-    check_names([*files, *pages])
-    wrong = []
-    if {k: digest(v) for k, v in pages.items()} != catalog["indexes"]:
-        wrong.append("索引清单与文档清单不一致")
-    expected = {k: info["sha256"] for k, info in files.items()}
-    expected.update(catalog["indexes"])
 
-    def mismatched(key):
-        """逐一比对磁盘内容，只保留不一致的路径，缺失文件也属于校验异常。"""
-        data = existing(safe_path(root, key))
-        return data is None or digest(data) != expected[key]
+def documents(catalog):
+    """清单保留稳定来源标识，向读者展示实际的库内路径。"""
+    return {info.get("path", key): info for key, info in catalog["files"].items()}
+
+
+def snapshot(root, catalog, scopes=None):
+    """并行读取受管文件，覆盖或迁移前核对所有原件和导航页的摘要。"""
+    managed = documents(catalog)
+    if len(managed) != len(catalog["files"]):
+        raise ValueError("清单中有重复的阅读路径")
+    check_names([*managed, *catalog["indexes"]])
+    if scopes is not None:
+        managed = {k: v for k, v in managed.items() if reading.scope(v) in scopes}
+
+    def checked(path):
+        """检测原件缺失、手改和链接跳转，不能把库内改动当作新来源。"""
+        data = existing(safe_path(root, path))
+        if data is None:
+            raise ValueError(f"缺少已登记的文件 {path}")
+        if path in managed:
+            reading.original(managed[path], data)
+        elif digest(data) != catalog["indexes"][path]:
+            raise ValueError(f"索引有手工内容，请先移到独立笔记 {path}")
+        return path, data
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        wrong.extend(key for key, bad in zip(expected, pool.map(mismatched, expected)) if bad)
-    return wrong
+        return dict(pool.map(checked, [*managed, *catalog["indexes"]]))
+
+
+def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None):
+    """预览或生成更新计划。旧目录和过滤项只经显式整理处理，普通归档不清空旧库。"""
+    if catalog["format"] == 1 and not organize:
+        raise ValueError("旧版知识库请先运行 organize 预览，再用 organize --apply 整理")
+    # 日常归档只重排受影响的项目或专题。显式整理和校验才读取全部正文。
+    scopes = None if organize else {reading.scope(v) for v, _ in incoming.values()}
+    before = snapshot(root, catalog, scopes)
+    untouched = {}
+    files = {}
+    bodies = {}
+    counts = Counter()
+    preferred = catalog.get("preferred", {}).copy()
+    for key, old in catalog["files"].items():
+        if scopes is not None and reading.scope(old) not in scopes:
+            untouched[key] = old
+            continue
+        if organize and not eligible(old["source"], old["title"]):
+            counts["移出"] += 1
+            continue
+        body = reading.original(old, before[old.get("path", key)])
+        if organize and not eligible(old["source"], title_of(old["source"], body)):
+            counts["移出"] += 1
+            continue
+        files[key] = old.copy()
+        if organize and old["category"] in ("测试与性能", "评审与复盘"):
+            files[key]["category"] = classify(old["source"], old["title"])
+        bodies[key] = body
+
+    if prefer:
+        if not any(v["project"] == project and not v["topic"] and v["version"] == prefer
+                   for v in files.values()):
+            raise ValueError(f"项目 {project} 没有可用的版本 {prefer}")
+        preferred[project] = component(prefer)
+
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for key, (info, body) in sorted(incoming.items()):
+        if not eligible(info["source"], info["title"]):
+            raise ValueError(f'不符合 Markdown 归档范围 {info["source"]}')
+        prior = files.get(key)
+        if prior and any(prior[k] != info[k] for k in ("source", "project", "topic")):
+            raise ValueError(f"其他来源已占用该位置 {key}")
+        if prior and all(prior[k] == info[k] for k in ("sha256", "category", "version")):
+            counts["不变"] += 1
+            continue
+        files[key] = dict(info, updated=stamp)
+        bodies[key] = body
+        counts["更新" if prior else "新增"] += 1
+
+    reading.arrange(files, preferred)
+    all_files = {**untouched, **files}
+    pages = reading.indexes(all_files)
+    check_names([*(v["path"] for v in all_files.values()), *pages])
+    targets = reading.references(files, bodies)
+    desired = {}
+    for key, info in files.items():
+        rendered = reading.render(info, bodies[key], targets)
+        if reading.original(info, rendered) != bodies[key]:
+            raise ValueError(f"阅读副本未能还原原文 {key}")
+        desired[info["path"]] = rendered
+    desired.update(pages)
+    check_names(set(before) | set(desired))
+
+    def check_new(key):
+        """未登记的同名文件属于用户，预检发现冲突即停止整批写入。"""
+        dest = safe_path(root, key)
+        if dest.exists():
+            raise ValueError(f"目标已有未登记的内容 {key}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(check_new, sorted(set(desired) - set(before))))
+    changes = {key: (before.get(key), body) for key, body in desired.items()
+               if before.get(key) != body}
+    for key in sorted(set(before) - set(desired)):
+        changes[key] = (before[key], None)
+    updated = {"format": 2, "files": all_files, "preferred": preferred,
+               "indexes": {key: digest(body) for key, body in pages.items()}}
+    return updated, changes, counts
+
+
+def verify(root, catalog):
+    """验证原始摘要、阅读副本与导航的一致性。旧库可先校验再整理。"""
+    snapshot(root, catalog)
+    if catalog["format"] == 1:
+        return []
+    pages = reading.indexes(catalog["files"])
+    if {k: digest(v) for k, v in pages.items()} != catalog["indexes"]:
+        return ["索引与文档清单不一致"]
+    return []

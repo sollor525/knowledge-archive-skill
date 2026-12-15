@@ -11,7 +11,8 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import library
-from sources import TEXT, collect, component, digest, local_path, project_root, revision, safe_path
+import reading
+from sources import DOCUMENTS, collect, component, digest, local_path, project_root, revision, safe_path
 
 
 def settings(args, repo):
@@ -59,19 +60,22 @@ def parser():
     subs = cli.add_subparsers(dest="action", required=True)
     subs.add_parser("status", help="查看当前项目、库位置和自动归档偏好")
     save = subs.add_parser("archive", help="预览或执行归档")
-    save.add_argument("paths", nargs="+", help="相对项目根的文档目录、文件或指定附件")
+    save.add_argument("paths", nargs="+", help="相对项目根的目录或 Markdown 正式文档")
     save.add_argument("--ref", help="从本地 Git 分支、标签或提交读取")
-    save.add_argument("--version", help="版本目录名")
+    save.add_argument("--version", help="用于检索和区分文档的版本名")
     save.add_argument("--topic", help="将可跨项目复用的资料归入指定公共专题")
     save.add_argument("--category", help="手动指定这批文档的类别")
     save.add_argument("--apply", action="store_true", help="执行已获授权的本地写入")
+    tidy = subs.add_parser("organize", help="预览全库整理，排除非 Markdown、评审和测试资料")
+    tidy.add_argument("--prefer-version", help="同源文档以指定项目的这个版本为主，其他版本另列")
+    tidy.add_argument("--apply", action="store_true", help="整理全库并移出被排除的受管副本")
     search = subs.add_parser("search", help="按标题、路径、类型和正文查找，多个关键词需全部匹配")
     search.add_argument("terms", nargs="*", help="不填时按范围列出原件")
     search.add_argument("--all", action="store_true", help="扩展到所有项目")
     search.add_argument("--project-only", action="store_true", help="排除公共技术专题")
     search.add_argument("--topic", help="只查指定公共专题")
     search.add_argument("--category", help="只查指定分类")
-    search.add_argument("--version", help="只查指定版本目录")
+    search.add_argument("--version", help="只查指定版本")
     search.add_argument("--limit", type=int, default=10, help="最多显示多少条结果")
     read = subs.add_parser("read", help="按检索结果的库内路径读取原文")
     read.add_argument("path", help="清单中登记的相对路径")
@@ -96,11 +100,20 @@ def align_versions(files, incoming, version, category):
     # 来源包括项目、专题及分支，防止不同交付版本相互覆盖。
     fields = ("workspace", "project", "topic", "source", "origin", "branch")
     previous = {}
+    shared = {}
+    identity = ("workspace", "project", "source", "branch", "origin", "sha256")
     for key, info in files.items():
         previous.setdefault(tuple(info[k] for k in fields), []).append(key)
+        if info["topic"]:
+            shared[tuple(info[k] for k in identity)] = key
     aligned = {}
     for key, (info, body) in incoming.items():
         known = previous.get(tuple(info[k] for k in fields), [])
+        # 整目录导入时复用相同来源的相同专题版本，不自动把项目内的新内容发布到共享区。
+        same = shared.get(tuple(info[k] for k in identity))
+        if not known and not info["topic"] and not version and not category and same:
+            aligned[same] = (files[same], body)
+            continue
         if not version and key not in known and known:
             if len(known) != 1:
                 raise ValueError(f'原件有多个已归档版本，请用 --version 指定 {info["source"]}')
@@ -129,8 +142,28 @@ def archive(args, repo, root, project, named):
             library.commit(root, old, new, changes)
     print("已执行" if args.apply else "仅预览", root)
     for key in sorted(incoming):
-        print(("写入 " if key in changes else "保留 ") + key)
+        path = new["files"][key]["path"]
+        print(("写入 " if path in changes else "保留 ") + path)
     print(f"新增 {counts['新增']}，更新 {counts['更新']}，不变 {counts['不变']}，共 {len(incoming)} 份")
+
+
+def organize(args, root, project):
+    """只整理本库已登记的副本，预览列出将移出阅读目录的全部文件。"""
+    with library.locked(root) if args.apply else nullcontext():
+        old = library.load(root)
+        if not old["files"]:
+            raise ValueError("知识库为空，没有需要整理的文件")
+        new, changes, counts = library.prepare(
+            root, old, {}, organize=True, project=project, prefer=args.prefer_version
+        )
+        if args.apply:
+            library.commit(root, old, new, changes)
+    print("已整理" if args.apply else "仅预览", root)
+    for key in sorted(set(old["files"]) - set(new["files"])):
+        print("移出", old["files"][key].get("path", key))
+    moved = sum(old["files"][k].get("path", k) != v["path"] for k, v in new["files"].items())
+    print(f'保留 {len(new["files"])} 篇，移出 {counts["移出"]} 份，调整路径 {moved} 篇，'
+          f'索引 {len(new["indexes"])} 份，文件变更 {len(changes)} 项')
 
 
 def matches(args, project, info):
@@ -150,9 +183,9 @@ def matches(args, project, info):
 
 
 def rank(key, info, terms, root, branch):
-    """按标题、文件名、类别和全文评分，返回命中片段与行号。附件只查元数据。"""
+    """按标题、原文件名、类别和全文评分，返回命中片段与行号。"""
     title = info["title"].casefold()
-    path = key.casefold()
+    path = info["source"].casefold()
     meta = (title + " " + path + " " + info["category"] + " " + info["branch"]).casefold()
     score = 3 if info["version"] == branch.replace("/", "／") else 0
     snippet = ""
@@ -165,8 +198,10 @@ def rank(key, info, terms, root, branch):
         elif title.startswith(phrase):
             score += 12
         text = ""
-        if Path(key).suffix.lower() in TEXT:
+        if Path(key).suffix.lower() in DOCUMENTS:
             body = safe_path(root, key).read_bytes()
+            if digest(body) == info.get("saved", info["sha256"]):
+                body = reading.original(info, body)
             text = body.decode("utf-8-sig")
         folded = text.casefold()
         for term in terms:
@@ -215,7 +250,7 @@ def search(args, root, project, branch, files):
         print(key)
         title = info["title"]
         label = title if title.endswith(" · " + info["category"]) else title + " · " + info["category"]
-        print(f'  {label} · {library.source_label(info)}')
+        print(f'  {label} · {info["version"]} · {library.source_label(info)}')
         if snippet:
             print(snippet)
 
@@ -231,11 +266,12 @@ def read(args, root, files):
     body = path.read_bytes()
     print(f'{info["project"]} · {info["version"]} · {library.source_label(info)}')
     print(f'原路径 {info["source"]} · 归档于 {info["updated"]}')
-    if digest(body) != info["sha256"]:
+    if digest(body) != info.get("saved", info["sha256"]):
         print("注意，库内原件与归档摘要不一致，请核对改动。")
-    if path.suffix.lower() not in TEXT:
-        print(f"二进制附件 {path}")
-        return
+    else:
+        body = reading.original(info, body)
+    if path.suffix.lower() not in DOCUMENTS:
+        raise ValueError("仅可读取 Markdown 文档")
     lines = body.decode("utf-8-sig").splitlines()
     if args.start > len(lines) + 1:
         raise ValueError(f"起始行超出全文 {len(lines)} 行")
@@ -251,8 +287,11 @@ def main():
     if args.action == "archive":
         archive(args, repo, root, project, named)
         return
+    if args.action == "organize":
+        organize(args, root, project)
+        return
     catalog = library.load(root)
-    files = catalog["files"]
+    files = library.documents(catalog)
     if args.action == "status" or (args.action == "search" and not args.all and not args.topic):
         check_project(files, project, repo, named)
     if args.action == "status":

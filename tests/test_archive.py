@@ -15,6 +15,7 @@ from urllib.parse import unquote
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "knowledge-archive" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import library
+import reading
 import sources
 
 
@@ -54,8 +55,11 @@ class ArchiveTests(unittest.TestCase):
         return path
 
     def stored(self, name):
-        """定位默认项目工作区的原件。"""
-        return self.root / "项目" / self.repo.name / "工作区" / name
+        """按源路径查找当前项目的唯一阅读副本。"""
+        files = library.documents(library.load(self.root))
+        paths = [k for k, v in files.items() if v["source"] == name and v["project"] == self.repo.name]
+        self.assertEqual(len(paths), 1)
+        return self.root / paths[0]
 
     def test_preview_apply_update_and_repeat(self):
         """预览无写入，归档保留字节，重复归档不触碰清单，修改后正确更新。"""
@@ -63,7 +67,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("仅预览", self.cli("archive", "docs"))
         self.assertFalse(self.root.exists())
         self.cli("archive", "docs", "docs/design/app.md", "--apply")
-        self.assertEqual(path.read_bytes(), self.stored("docs/design/app.md").read_bytes())
+        item = next(iter(library.load(self.root)["files"].values()))
+        self.assertEqual(path.read_bytes(), reading.original(item, self.stored("docs/design/app.md").read_bytes()))
         before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*") if p.is_file()}
         self.assertIn("不变 1", self.cli("archive", "docs", "--apply"))
         self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.read_bytes())
@@ -112,37 +117,41 @@ class ArchiveTests(unittest.TestCase):
         self.write("docs/b.md", "# 原始")
         self.cli("archive", "docs", "--apply")
         self.write("docs/a.md", "# 另一个")
-        self.stored("docs/b.md").write_bytes(b"hand note")
+        current = self.stored("docs/b.md")
+        original = current.read_bytes()
+        added = current.parent / "另一个.md"
+        current.write_bytes(b"hand note")
         self.cli("archive", "docs", "--apply", fail=True)
-        self.assertFalse(self.stored("docs/a.md").exists())
+        self.assertFalse(added.exists())
         self.assertEqual(self.stored("docs/b.md").read_bytes(), b"hand note")
         self.cli("verify", fail=True)
-        self.assertIn("摘要不一致", self.cli("read", "项目/项目 A/工作区/docs/b.md"))
-        self.stored("docs/b.md").write_bytes((self.repo / "docs/b.md").read_bytes())
-        self.stored("docs/a.md").write_bytes(b"unmanaged")
+        self.assertIn("摘要不一致", self.cli("read", current.relative_to(self.root).as_posix()))
+        current.write_bytes(original)
+        added.write_bytes(b"unmanaged")
         self.cli("archive", "docs", "--apply", fail=True)
-        self.assertEqual(self.stored("docs/a.md").read_bytes(), b"unmanaged")
+        self.assertEqual(added.read_bytes(), b"unmanaged")
         (self.root / library.HOME).write_bytes(b"private index")
         self.cli("archive", "docs/b.md", "--apply", fail=True)
         self.assertEqual((self.root / library.HOME).read_bytes(), b"private index")
 
-    def test_binary_attachments_and_relative_links(self):
-        """原样保存附件和文件间链接，索引对空格、括号与片段字符正确转义。"""
-        self.write("notes/例子 (一)#.md", "# 示例 [笔记]\n[源码](sample.c)")
-        self.write("notes/sample.c", "/* example */\n")
-        self.write("notes/.hidden.txt", "hidden")
-        self.write("notes/wrong.bin", "binary")
-        self.write("notes/sample.pdf", "%PDF-1.5")
+    def test_markdown_only_and_relative_links(self):
+        """过滤附件与测试报告，保留正文和外链。标题特殊字符不能破坏索引。"""
+        self.write("notes/例子 (一)#.md", "# 示例 [笔记]\n[源码](sample.c)\n[另一份](other.md)")
+        self.write("notes/other.md", "# 配置 (二)\n[外部](https://example.org/document.pdf)")
+        for name in ("sample.c", "sample.pdf", "list.csv", ".hidden.md", "sample.zip",
+                     "testing.md", "tests/README.md", "复查报告.md", "x_rEvIeW.md"):
+            self.write("notes/" + name, "# 此文件不应归档")
+        self.write("notes/memo.md", "# 测试计划")
         self.cli("archive", "notes", "--apply")
-        self.assertFalse(self.stored("notes/sample.c").exists())
-        self.cli("archive", "notes/sample.c", "--apply")
-        self.cli("archive", "notes/sample.pdf", "--topic", "样例", "--apply")
-        self.assertIn("二进制附件", self.cli("read", "技术知识/样例/notes/sample.pdf"))
-        self.assertEqual(len(library.load(self.root)["files"]), 4)
-        for page in self.root.rglob("00-*.md"):
+        self.cli("archive", "notes/sample.c", "--apply", fail=True)
+        self.cli("archive", "notes/sample.pdf", "--apply", fail=True)
+        self.cli("archive", "notes/other.md", "--topic", "样例", "--apply")
+        self.assertEqual(len(library.load(self.root)["files"]), 3)
+        self.assertIn("匹配 0 份", self.cli("search", "此文件不应归档"))
+        for page in self.root.rglob("*.md"):
             text = page.read_text(encoding="utf-8")
             for url in re.findall(r"\]\(([^)]+)\)", text):
-                if not url.startswith("#"):
+                if not url.startswith(("#", "https:")):
                     self.assertTrue((page.parent / unquote(url)).is_file(), url)
         self.assertIn("关联资料", (self.root / "项目/项目 A/00-项目索引.md").read_text(encoding="utf-8"))
 
@@ -185,10 +194,10 @@ class ArchiveTests(unittest.TestCase):
         self.write("docs/design/task_queue.md", "# Task Queue · 设计\n独有内容\n末行")
         self.cli("archive", "docs", "--apply")
         result = self.cli("search", "Task", "queue", "--limit", "1")
-        self.assertIn("task_queue.md", result)
-        self.assertNotIn("auto.md", result)
+        self.assertIn("Task Queue · 设计.md", result)
+        self.assertNotIn("自动 Task Queue", result)
         self.assertIn("L2", self.cli("search", "独有内容"))
-        output = self.cli("read", "项目/项目 A/工作区/docs/design/task_queue.md",
+        output = self.cli("read", result.splitlines()[1],
                           "--start", "2", "--lines", "1")
         self.assertIn("独有内容", output)
         self.assertNotIn("末行", output)
@@ -216,8 +225,9 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 library.commit(self.root, old, new, changes)
         self.assertEqual(library.load(self.root), old)
-        self.assertEqual(self.stored("docs/a.md").read_bytes(), b"old")
-        self.assertFalse(self.stored("docs/b.md").exists())
+        self.assertEqual(reading.original(next(iter(old["files"].values())),
+                                          self.stored("docs/a.md").read_bytes()), b"old")
+        self.assertFalse((self.stored("docs/a.md").parent / "b.md").exists())
         self.cli("verify")
 
     @unittest.skipUnless(shutil.which("git"), "需要本地 Git")
@@ -231,6 +241,9 @@ class ArchiveTests(unittest.TestCase):
         git("init")
         git("symbolic-ref", "HEAD", "refs/heads/main")
         source = self.write("docs/deploy/setup.md", "# 离线安装\n历史版本")
+        self.write("docs/test/doc.md", "# 回归样本")
+        self.write("docs/module_review.md", "# 评估信息")
+        self.write("docs/guide.pdf", "PDF")
         git("add", "docs")
         git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-m", "test")
         git("branch", "feature/one")
@@ -239,6 +252,7 @@ class ArchiveTests(unittest.TestCase):
         before = git("status", "--porcelain")
         self.cli("archive", "--ref", "feature/one", "docs", "--apply", cwd=source.parent)
         self.cli("archive", "docs", "--apply")
+        self.assertEqual(len(library.load(self.root)["files"]), 3)
         self.assertEqual(before, git("status", "--porcelain"))
         self.assertEqual("main", git("symbolic-ref", "--short", "HEAD"))
         self.assertIn("历史版本", self.cli("search", "历史版本", "--version", "feature/one"))

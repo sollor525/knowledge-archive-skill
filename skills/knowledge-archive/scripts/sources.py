@@ -8,12 +8,14 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 
-# 目录只收文档和常见配图。交付样例及源码须以文件名逐一指定。
-DOCUMENTS = {".md", ".markdown", ".rst", ".txt", ".adoc", ".pdf", ".docx",
-             ".pptx", ".xlsx", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
-ATTACHMENTS = {".c", ".h", ".py", ".rs", ".go", ".js", ".ts", ".java", ".sh",
-               ".cpp", ".hpp", ".csv", ".json", ".html", ".rules", ".zip", ".svg"}
-TEXT = {".md", ".markdown", ".rst", ".txt", ".adoc"} | (ATTACHMENTS - {".zip"})
+# 只收 Markdown 笔记。按英文单词边界匹配，避免误伤 overview、preview 和 latest。
+DOCUMENTS = {".md", ".markdown"}
+CAMEL_WORDS = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+EXCLUDED = re.compile(
+    r"(?<![a-z])(?:reviews?|reviewing|audits?|tests?|testing|testcases?|testplans?|"
+    r"unittests?|testreports?|testdata|pytest)(?![a-z])|"
+    r"评审|审查|审计|复查|核对报告|测试|自测|单测|回归报告|回归用例", re.I
+)
 RESERVED = re.compile(r"(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)")
 # 只拦截可明确识别的敏感格式，报错时不输出命中内容。
 SENSITIVE = re.compile(
@@ -116,22 +118,19 @@ def revision(repo, ref=None):
     return branch.decode().strip() or commit[:12] or "工作区", commit
 
 
-def eligible(name, explicit):
-    """判断文件类型。指定单个不支持的文件时报错，目录内无关文件跳过。"""
-    suffix = PurePosixPath(name).suffix.lower()
-    if suffix in DOCUMENTS or (explicit and suffix in ATTACHMENTS):
-        return True
-    if explicit:
-        raise ValueError(f"不支持归档该文件 {name}")
-    return False
+def eligible(name, title=""):
+    """按来源路径和文档标题筛选。普通英文、混合大小写与驼峰命名都要检查。"""
+    words = name + " " + title
+    return (PurePosixPath(name).suffix.lower() in DOCUMENTS and not EXCLUDED.search(words)
+            and not EXCLUDED.search(CAMEL_WORDS.sub(" ", words)))
 
 
 def disk_files(repo, name):
     """读取工作区选定路径，保留相对于项目根的文件名，忽略隐藏文件。"""
     path = safe_path(repo, name)
     if path.is_file():
-        eligible(name, True)
-        yield name, path.read_bytes()
+        if eligible(name):
+            yield name, path.read_bytes()
         return
     if not path.is_dir():
         raise ValueError(f"找不到源文件或目录 {name}")
@@ -141,13 +140,13 @@ def disk_files(repo, name):
         raise error
 
     for base, dirs, files in os.walk(path, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not EXCLUDED.search(d))
         for item in dirs + sorted(files):
             if item.startswith("."):
                 continue
             key = (Path(base) / item).relative_to(repo).as_posix()
             source = safe_path(repo, key)
-            if item not in dirs and eligible(key, False):
+            if item not in dirs and eligible(key):
                 if not source.is_file():
                     raise ValueError(f"源文件类型异常 {key}")
                 yield key, source.read_bytes()
@@ -167,44 +166,70 @@ def git_files(repo, name, commit):
         key = raw.decode("utf-8")
         if any(part.startswith(".") for part in PurePosixPath(key).parts):
             continue
+        if not eligible(key):
+            continue
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             raise ValueError(f"归档不支持链接或子模块 {key}")
-        if eligible(key, key == name):
-            if relative(key) != key:
-                raise ValueError(f"文件名不适合跨平台归档 {key}")
-            yield key, git(repo, "cat-file", "blob", oid.decode())
+        if relative(key) != key:
+            raise ValueError(f"文件名不适合跨平台归档 {key}")
+        yield key, git(repo, "cat-file", "blob", oid.decode())
 
 
 def title_of(name, data):
-    """优先读取文档标题，文本含明显密钥格式时拒绝归档。"""
-    path = PurePosixPath(name)
-    suffix = path.suffix.lower()
-    if suffix in TEXT:
-        text = data.decode("utf-8-sig")
-        if "\x00" in text or SENSITIVE.search(text):
-            raise ValueError(f"疑似包含凭据或非文本内容，请先核对并脱敏 {name}")
-        if suffix in (".md", ".markdown", ".rst", ".adoc", ".txt"):
-            for line in text.splitlines()[:50]:
-                if line.startswith(("# ", "= ")):
-                    return line[2:].strip()[:120] or path.name
-                if suffix == ".rst" and line.strip() and line[0].isalnum():
-                    return line.strip()[:120]
-    return path.name
+    """读取 Markdown 标题，忽略代码块中的示例。内容疑似包含凭据时拒绝归档。"""
+    text = data.decode("utf-8-sig")
+    if "\x00" in text or SENSITIVE.search(text):
+        raise ValueError(f"疑似包含凭据或非文本内容，请先核对并脱敏 {name}")
+    lines = text.splitlines()[:80]
+    yaml_title = ""
+    if lines and lines[0].strip() == "---":
+        # 只取常见的单行标题，不执行 YAML 对象或标签。
+        for index, line in enumerate(lines[1:], 1):
+            if line.strip() in ("---", "..."):
+                lines = lines[index + 1:]
+                break
+            if re.match(r"^title\s*:", line, re.I):
+                yaml_title = line.split(":", 1)[1].strip().strip("\"'")[:120]
+    fence = ""
+    header = ""
+    fallback = ""
+    for index, line in enumerate(lines):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence):
+                fence = ""
+        if fence or marker:
+            continue
+        match = re.match(r"^ {0,3}(#{1,6})\s+(.+)$", line)
+        if match:
+            value = match[2].strip()[:120]
+            if len(match[1]) == 1:
+                header = value
+                break
+            fallback = fallback or value
+        elif index and re.fullmatch(r" {0,3}(?:=+|-+)\s*", line):
+            fallback = fallback or lines[index - 1].strip()[:120]
+    title = header or fallback
+    if yaml_title and not eligible(name, yaml_title):
+        return yaml_title
+    return title or yaml_title or PurePosixPath(name).stem
 
 
 def classify(name, title):
     """从文件路径与标题推断类别，调用方可显式指定更合适的分类。"""
     path = name.casefold()
     checks = (
+        ("发布与交付", ("releases/", "delivery", "交付手册", "发布说明")),
         ("需求", ("requirements", "需求", "产品规格", "prd.")),
         ("设计", ("design", "architecture", "架构", "设计", "decisions/")),
         ("部署与运维", ("deploy", "install", "configuration", "operation", "build_system",
                     "部署", "安装", "运维", "构建", "runbook")),
-        ("发布与交付", ("releases/", "delivery", "交付", "发布说明")),
-        ("评审与复盘", ("review", "复盘", "审查", "故障", "postmortem")),
+        ("部署与运维", ("故障", "复盘", "postmortem")),
         ("模块", ("modules/", "模块")),
         ("接口", ("api", "cli.", "reference/", "backend", "接口")),
-        ("测试与性能", ("test", "performance", "测试", "性能")),
+        ("设计", ("performance", "性能")),
         ("技术指南", ("guides/", "guide.", "教程", "指南")),
     )
     for text in (path, title.casefold()):
@@ -234,10 +259,10 @@ def collect(repo, project, paths, ref, version, topic, category):
     for supplied in paths:
         name = relative(supplied)
         files = git_files(repo, name, commit) if ref else disk_files(repo, name)
-        count = 0
         for key, data in files:
-            count += 1
             title = title_of(key, data)
+            if not eligible(key, title):
+                continue
             edition = version or label.replace("/", "／")
             if not topic and not version and not ref and (commit or label != "工作区"):
                 # 未跟踪的资料可能由其他分支留下，不能直接视为当前版本交付物。
@@ -252,6 +277,6 @@ def collect(repo, project, paths, ref, version, topic, category):
             if target in prepared and prepared[target][0] != info:
                 raise ValueError(f"同一路径对应了不同来源 {target}")
             prepared[target] = info, data
-        if not count:
-            raise ValueError(f"没有可归档的文档 {name}")
+    if not prepared:
+        raise ValueError("没有符合条件的 Markdown 文档")
     return prepared
