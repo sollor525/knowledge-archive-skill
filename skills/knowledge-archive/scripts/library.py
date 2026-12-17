@@ -228,8 +228,8 @@ def snapshot(root, catalog, scopes=None):
         return dict(pool.map(checked, [*managed, *catalog["indexes"]]))
 
 
-def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None, delivery_check=False):
-    """预览或生成更新计划。旧目录和过滤项只经显式整理处理，普通归档不清空旧库。"""
+def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None, checked_topics=()):
+    """生成本批更新计划。按已核对的事项更新入口，旧目录和过滤项只经显式整理处理。"""
     if catalog["format"] == 1 and not organize:
         raise ValueError("旧版知识库请先运行 organize 预览，再用 organize --apply 整理")
     if not organize and needs_migration(catalog):
@@ -276,9 +276,10 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
         if prior and any(prior[k] != info[k] for k in ("source", "project", "topic")):
             raise ValueError(f"其他来源已占用该位置 {key}")
         if prior and all(prior.get(k) == info.get(k) for k in ("sha256", "category", "version", "override")):
-            # 相同正文可以分次确认交付用途，避免窄范围复核抹掉既有入口。正文变更时重新判定。
+            # 同一正文只替换本次复核的用途。纠正旧版误列的项目需求入口，同时保留未复核的用途。
             if "delivery" in info:
-                roles = sorted(set(prior.get("delivery", [])) | set(info["delivery"]))
+                retained = set(prior.get("delivery", [])).difference(checked_topics)
+                roles = sorted(retained.union(info["delivery"]))
                 if roles != prior.get("delivery", []):
                     files[key]["delivery"] = roles
                     counts["更新"] += 1
@@ -297,7 +298,7 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
     desired = {}
     for key, info in files.items():
         # 只检查本次选入的交付文档。历史版本和未选中的资料不参与本批缺项判断。
-        checked = delivery_check and key in incoming and not info["topic"]
+        checked = bool(checked_topics) and key in incoming and not info["topic"]
         rendered = reading.render(info, bodies[key], targets, checked)
         if reading.original(info, rendered) != bodies[key]:
             raise ValueError(f"阅读副本未能还原原文 {key}")

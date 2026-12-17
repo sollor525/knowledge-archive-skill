@@ -32,9 +32,10 @@ PROCESS = re.compile(
     r"(?<![a-z])(?:drafts?|wip|work in progress|work ?logs?|dev ?logs?|development plan|"
     r"implementation plan|roadmap|sprint notes|status update|meeting notes|handoff notes)(?![a-z])")
 WHITEPAPER = re.compile(r"白皮书|(?<![a-z])white ?papers?(?![a-z])")
+MANUAL = re.compile(r"用户手册|用户指南|使用手册|(?<![a-z])user (?:manual|guide)(?![a-z])")
 USAGE = re.compile(
-    r"使用说明|使用指南|使用手册|用户指南|用户手册|操作手册|快速上手|快速入门|入门指南|"
-    r"(?<![a-z])(?:user (?:manual|guide)|usage|quick ?start|getting started)(?![a-z])")
+    MANUAL.pattern + r"|使用说明|使用指南|操作手册|快速上手|快速入门|入门指南|"
+    r"(?<![a-z])(?:usage|quick ?start|getting started)(?![a-z])")
 # 单词边界只限制英文字母，中文与英文术语相邻时仍可识别。
 PLAN = re.compile(
     r"(?<![a-z])(?:tests?|testing|acceptance|validation|regression|qa|e2e)[ -]*"
@@ -55,7 +56,7 @@ SPEC = re.compile(r"(?<![a-z])(?:designs?|architecture|hld|lld)(?![a-z])|设计|
 OPS = re.compile(
     r"(?<![a-z])(?:deploy(?:ment)?|install(?:ation)?|operations?|ops|runbooks?|configuration|"
     r"build|setup|administration|maintenance|upgrade|troubleshooting|commands?|user (?:guide|manual))(?![a-z])|"
-    r"部署|安装|编译|构建|打包|运维|维护|值班|排障|排查|直连恢复|升级|配置手册|发布手册|交付手册|操作指南|现场判定|诊断|配置选择|"
+    r"部署|安装|编译|构建|打包|运维|维护|值班|排障|排查|直连恢复|升级|配置参考|配置项说明|发布手册|交付手册|操作指南|现场判定|诊断|配置选择|"
     r"(?:操作|使用|用户|维护|配置|管理)(?:手册|指南|说明)|备份与恢复|容量规划|启停与释放|资源监控|就绪判断|发布与回退|发布、装载与撤回|故障处理|配置与匹配")
 
 

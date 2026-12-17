@@ -65,6 +65,16 @@ class ProjectDocsTests(unittest.TestCase):
         self.assertIn("manual.md:4 代码围栏未闭合", output)
         self.assertIn("3 项需要核对", output)
 
+    def test_spaced_section_in_navigation(self):
+        """目录误贴带空格的需求标题时明确指向错误行，合法的链接标题及代码示例保持有效。"""
+        self.write("spec.md", "# 项目需求\n## 需求 3 Linux 兼容性\n[兼容性](#需求-3-Linux 兼容性)\n")
+        self.write("README.md", '[需求](spec.md#需求-3-Linux 兼容性)\n'
+                   '[条件](spec.md#需求-3-linux-兼容性 "查看条款")\n')
+        out = self.check("--entry", "README.md", "spec.md", code=1)
+        self.assertIn("spec.md:3", out)
+        self.assertIn("README.md:1", out)
+        self.assertIn("2 项需要核对", out)
+
     def test_skip_examples(self):
         """代码示例、外部链接、站点路由及不完整语法不会当成本地文档。"""
         self.write("guide.md", (

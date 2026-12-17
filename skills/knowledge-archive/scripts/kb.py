@@ -149,12 +149,12 @@ def archive(args, repo, root, project, named):
         print("跳过", name)
     if wanted:
         # 把缺项留在源项目处理。检查失败时尚未创建库、写入清单或发布任何部分。
-        delivery.check(incoming, wanted)
+        delivery.check(incoming, wanted, baseline["files"])
     with library.locked(root) if args.apply else nullcontext():
         old = library.load(root)
         if old != baseline:
             raise ValueError("归档准备期间清单已更新，请重新预览")
-        new, changes, counts = library.prepare(root, old, incoming, delivery_check=bool(wanted))
+        new, changes, counts = library.prepare(root, old, incoming, checked_topics=wanted)
         if args.apply:
             library.commit(root, old, new, changes)
     print("已执行" if args.apply else "仅预览", root)

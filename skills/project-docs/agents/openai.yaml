@@ -1,4 +1,4 @@
 interface:
   display_name: "项目文档编写与评审"
-  short_description: "按读者任务和项目事实编写、补全并评审需求、设计、接口、验收与运维文档"
-  default_prompt: "使用 $project-docs 对照本版实现和已确认的需求，补齐项目文档，重点说明设计依据、关键流程、失败处理和验证方法。"
+  short_description: "按读者任务编写和评审白皮书、统一需求规格、用户手册、设计、接口与验收文档"
+  default_prompt: "使用 $project-docs 对照本版产品和已确认的需求补齐交付文档，分别核对用户白皮书、统一需求规格和用户手册，逐项说明配置用途和查看方法。"

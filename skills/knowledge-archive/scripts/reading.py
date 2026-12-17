@@ -241,7 +241,7 @@ def delivery_links(rows, page):
     lines = ["## 按任务查阅", ""]
     # 先列产品和使用入口，再列交付与研发参考，避免按字符排序时 CLI 总排在最前面。
     order = {name: index for index, name in enumerate(
-        ("白皮书", "需求", "使用说明", "部署", "维护", "CLI", "API", "编译", "打包",
+        ("白皮书", "需求", "用户手册", "使用说明", "部署", "维护", "CLI", "API", "编译", "打包",
          "概要设计", "详细设计", "模块设计", "测试验收"))}
     for version, topics in sorted(by_version.items()):
         lines.extend(["### " + escape(version), "", "| 查阅内容 | 文档 |", "| --- | --- |"])

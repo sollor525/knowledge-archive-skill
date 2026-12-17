@@ -4,7 +4,7 @@ import unittest
 from urllib.parse import unquote
 
 import test_archive as support
-from test_archive import library
+from test_archive import library, sources
 
 
 class DeliveryTests(unittest.TestCase):
@@ -19,6 +19,130 @@ class DeliveryTests(unittest.TestCase):
         """从知识库读回发布后的项目入口，解码相对路径以便检查。"""
         page = self.root / "项目" / self.repo.name / "00-项目索引.md"
         return unquote(page.read_text(encoding="utf-8"))
+
+    def test_paper_and_specification_must_be_separate(self):
+        """一篇合订稿不能同时交付给两类读者，也不能分两次把它登记成两个入口。"""
+        path = "docs/product.md"
+        self.write(path, "# 订单产品白皮书与需求规格\n## 白皮书\n处理订单。\n## 项目需求\n重复提交返回原订单。\n")
+        for wanted in ("白皮书,需求", "白皮书", "需求"):
+            with self.subTest(wanted=wanted):
+                out = self.cli("archive", path, "--require", wanted, "--apply", fail=True)
+                self.assertIn("分开", out)
+                self.assertIn(path, out)
+                self.assertFalse(self.root.exists())
+
+    def test_one_project_specification_per_edition(self):
+        """项目和产品规格共用一个入口，模块细节另列，增量发布不能留下第二个同版入口。"""
+        main, other = "docs/requirements.md", "docs/product.md"
+        self.write(main, "# 项目需求\n## 需求 1\n1. 重复请求应返回原编号。\n")
+        self.write(other, "# 产品需求规格\n请求须具备稳定编号。\n")
+        command = ("archive", "--version", "v1", "--require", "项目需求,产品需求", "--apply")
+        out = self.cli(*command, "docs", fail=True)
+        for text in (main, other, "合并"):
+            self.assertIn(text, out)
+        self.assertFalse(self.root.exists())
+        self.cli(*command, main)
+        before = library.load(self.root)
+        self.assertIn("合并", self.cli(*command, other, fail=True))
+        self.assertEqual(before, library.load(self.root))
+        self.cli("archive", other, "--version", "v2", "--require", "需求", "--apply")
+        self.write(main, "# 订单产品需求规格\n## 需求 1\n1. 重复请求返回原编号，不能再次扣款。\n")
+        self.write("docs/requirements/queue.md", "# 队列模块需求\n提交后记录排队时刻。\n")
+        self.cli(*command, main, "docs/requirements")
+        home = self.home().split("### v1\n")[1].split("### v2\n")[0]
+        row = next(line for line in home.splitlines() if line.startswith("| 需求 |"))
+        self.assertIn("订单产品需求规格", row)
+        self.assertEqual(row.count("]("), 1)
+        self.assertTrue(self.stored("docs/requirements/queue.md").is_file())
+        self.assertIn("校验通过", self.cli("verify"))
+
+    def test_recheck_legacy_module_link(self):
+        """旧版把模块细节列成项目入口。复核同版资料后移除错误用途，保留原件和分类入口。"""
+        module = "docs/requirements/queue.md"
+        self.write(module, "# 队列模块需求\n队列满时拒绝新任务。\n")
+        docs = sources.collect(self.repo, self.repo.name, [module], None, "v1", None, None)
+        for info, _ in docs.values():
+            info["delivery"] = ["需求"]
+        with library.locked(self.root):
+            old = library.load(self.root)
+            new, changes, _ = library.prepare(self.root, old, docs)
+            library.commit(self.root, old, new, changes)
+        self.write("docs/spec.md", "# 产品需求规格\n队列满时保留旧任务，拒绝新任务。\n")
+        command = ("archive", "docs", "--version", "v1", "--require", "需求")
+        self.cli(*command, "--apply")
+        row = next(line for line in self.home().splitlines() if line.startswith("| 需求 |"))
+        self.assertIn("产品需求规格", row)
+        self.assertNotIn("队列模块需求", row)
+        self.assertIn("拒绝新任务", self.stored(module).read_text(encoding="utf-8"))
+        self.assertIn("不变 2", self.cli(*command))
+
+    def test_duplicate_content_and_distinct_edition(self):
+        """同一正文改文件名也不能分作两个用途，既有同版入口和本批原件一起核对。"""
+        text = "# 报表服务\n具备权限后可生成报表。\n"
+        self.write("docs/white-paper.md", text)
+        self.write("docs/requirements.md", text)
+        args = ("archive", "--version", "v1", "--apply", "--require")
+        self.assertIn("相同", self.cli(*args, "白皮书,需求", "docs", fail=True))
+        self.assertFalse(self.root.exists())
+        self.cli(*args, "白皮书", "docs/white-paper.md")
+        before = library.load(self.root)
+        self.assertIn("相同", self.cli(*args, "需求", "docs/requirements.md", fail=True))
+        self.assertEqual(before, library.load(self.root))
+        self.write("docs/white-paper.md", "# Order portal white paper\n## System requirements\nA Linux host is needed.\n")
+        self.write("docs/requirements.md", "# Order portal requirements\nOnly editors can export orders.\n")
+        self.cli(*args, "白皮书,需求", "docs")
+        self.assertIn("校验通过", self.cli("verify"))
+
+    def test_requirement_summary_is_not_the_specification(self):
+        """只给项目需求的编号或摘要，无法独立阅读其验收条件。"""
+        name = "docs/requirements.md"
+        for text in ("# 项目需求摘要\n参见项目需求。\n", "# 产品需求规格\n编号沿用项目需求 1～20。\n"):
+            self.write(name, text)
+            out = self.cli("archive", name, "--require", "需求", "--apply", fail=True)
+            self.assertIn("需求", out)
+            self.assertFalse(self.root.exists())
+
+    def test_read_product_documents_without_source(self):
+        """用户按任务读白皮书、完整规格和用户手册，配置项从同版分册直接可达。"""
+        paper = self.write("docs/whitepaper.md", "# 报表白皮书\n## 业务需求\n离开页面后仍可查看报表。\n")
+        spec = self.write("docs/requirements.md", "# 报表产品需求规格\n## 需求 1 到期处理\n1. 到期后不能下载。\n")
+        guide = self.write("docs/guide.md", "# 报表用户手册\n## 配置\n在站点设置中修改[保留天数](config.md#保留天数)。\n"
+                           "## 查看结果\n保存后重新打开报表，核对到期日。\n")
+        config = self.write("docs/config.md", "# 配置参考\n## 保留天数\n控制报表可下载天数，默认 7，可设 1 到 30。\n")
+        cmd = ("archive", "docs", "--version", "v1", "--require", "白皮书,需求,用户手册")
+        self.assertIn("仅预览", self.cli(*cmd))
+        self.assertFalse(self.root.exists())
+        self.cli(*cmd, "--apply")
+        self.assertIn("不变 4", self.cli(*cmd))
+        for path in (paper, spec, guide, config):
+            path.unlink()
+        home = self.home()
+        for role, name in (("白皮书", "whitepaper"), ("需求", "requirements"), ("用户手册", "guide")):
+            row = next(line for line in home.splitlines() if line.startswith("| " + role + " |"))
+            self.assertEqual(row.count("]("), 1)
+            self.assertIn(self.stored("docs/" + name + ".md").name, row)
+        page = self.stored("docs/guide.md")
+        self.assertIn("配置参考.md#保留天数", unquote(page.read_text(encoding="utf-8")))
+        self.assertIn("默认 7", self.cli("read", str(self.stored("docs/config.md").relative_to(self.root))))
+        self.assertIn("校验通过", self.cli("verify"))
+
+    def test_manual_needs_configuration_and_inspection(self):
+        """简短指南、单项参考、空章节和命令样例均不足以通过用户手册检查。"""
+        self.write("docs/intro.md", "# 快速入门\n设置账户后查看列表。\n")
+        self.write("docs/cli.md", "# CLI 命令参考\n配置和查询参数。\n")
+        self.write("docs/api.md", "# API 使用指南\n配置请求，查看结果。\n")
+        self.write("docs/config.md", "# 配置参考\n设置超时后查询状态。\n")
+        name = "docs/guide.md"
+        cmd = ("archive", "docs", "--require", "用户手册", "--apply")
+        for text in ("进入订单列表。", "## 配置\n设置站点。\n## 查看结果\n待补充",
+                     "查看任务列表。\n<!-- 修改配置 -->\n~~~\n## 配置\n~~~"):
+            self.write(name, "# 用户手册\n" + text + "\n")
+            self.assertIn("用户手册", self.cli(*cmd, fail=True))
+            self.assertFalse(self.root.exists())
+        self.cli("archive", "docs/intro.md", "--require", "使用说明")
+        self.write(name, "# 用户手册\n本工具没有可调配置。运行后可在终端查看行数。\n")
+        self.cli(*cmd)
+        self.assertIn("| 用户手册 |", self.home())
 
     def test_complete_in_source_then_read_without_repo(self):
         """缺口在源项目补齐后才能发布，离开原仓库后仍能从任务入口找到产品与操作说明。"""

@@ -20,10 +20,12 @@ DEFINITION = re.compile(r"^ {0,3}\[(?P<label>[^\[\]]+)\]:\s*" + DESTINATION + r"
 # 代码片段先于链接识别。图片也检查路径，但不视为指向文档的导航。
 CODE = r"(?P<code>(?P<ticks>\x60+).*?(?P=ticks))"
 COMMENT = re.compile(CODE + r"|<!--.*?(?:-->|$)")
+# 正常链接和可选标题优先。误贴含空格的小节名也交给锚点检查，避免整条目录项被漏掉。
+SPACED_SECTION = r"""(?P<spaced>[^\s()<>#]*#[^\s()<>]+(?:[ \t]+[^\s()<>"']+)+)"""
 INLINE = re.compile(
     CODE + r"|"
     r"(?<![\\!])(?P<image>!?)\[(?P<text>[^\[\]\n]*)\]"
-    r"(?:\(\s*" + DESTINATION + r"\s*\)|\[(?P<reference>[^\[\]]*)\]|(?![\[(]))"
+    r"(?:\(\s*(?:" + DESTINATION + "|" + SPACED_SECTION + r")\s*\)|\[(?P<reference>[^\[\]]*)\]|(?![\[(]))"
 )
 ANCHOR = re.compile(r"""<(?:a|span)\s+[^>]*?(?:id|name)=["']([^"']+)["']""", re.I)
 
@@ -123,7 +125,7 @@ def scan(path):
                 anchors.add(key)
         for part in INLINE.finditer(line):
             if not part["code"]:
-                target = part["bracket"] or part["path"]
+                target = part["bracket"] or part["path"] or part["spaced"]
                 key = label(part["reference"] or part["text"]) if not target else ""
                 tokens.append((number, target, key, bool(part["image"])))
         anchors.update(ANCHOR.findall(INLINE.sub("", line)))

@@ -1,4 +1,4 @@
 interface:
   display_name: "项目交付知识库"
-  short_description: "先核实和补齐项目交付手册，再同步到按版本独立查阅的长期知识库"
-  default_prompt: "使用 $knowledge-archive 盘点当前项目的交付文档，先在源项目补齐适用缺口，核实后同步正式文档并检查独立阅读效果。"
+  short_description: "核实项目白皮书、需求、用户手册及配套文档，再按版本同步到长期知识库"
+  default_prompt: "使用 $knowledge-archive 在源项目补齐并核实交付文档，同步后从知识库分别检查白皮书、完整需求和用户手册，确认逐项配置说明可以直接查阅。"
