@@ -49,7 +49,7 @@ KB="$skills_dir/knowledge-archive/scripts/kb.py"
 | [产品白皮书](skills/project-docs/references/product.md#产品白皮书) | 面向用户独立成篇，用业务场景解释价值、适用条件、实际影响与限制 |
 | [统一需求规格](skills/project-docs/references/product.md#需求规格) | 同版项目需求与产品需求共用完整正文，保留编号、子条款、例外与验收条件 |
 | [用户手册](skills/project-docs/references/guides.md#用户手册) | 面向实际使用者，按任务说明配置、操作、查看、验证和恢复，提供[逐项配置说明](skills/project-docs/references/guides.md#逐项配置说明) |
-| [概要、详细及模块设计](skills/project-docs/references/design.md) | 设计依据、对象归属、状态、容量、异常与恢复。参见[完整模块示例](skills/project-docs/references/module-example.md) |
+| [概要、详细及模块设计](skills/project-docs/references/design.md) | 详细设计和模块设计需有流程图、流程说明、核心函数和核心结构体，解释状态归属、异常与恢复。参见[完整模块示例](skills/project-docs/references/module-example.md) |
 | [测试、验收和项目记录](skills/project-docs/references/acceptance.md) | 覆盖、方法、预期、证据和结论。区分交付材料与开发过程记录 |
 | [接口和命令参考](skills/project-docs/references/interfaces.md) | API、协议、SDK、配置、CLI 的调用条件、输入输出与失败语义 |
 | [编译、打包、部署与运维](skills/project-docs/references/guides.md) | 按平台和角色从准备材料到验证结果、处理失败与回退 |
@@ -189,7 +189,7 @@ python3 "$KB" search --project-only --version v2
 | 栏目 | 适合保存 | 典型边界 |
 | --- | --- | --- |
 | 需求文档 | 产品白皮书、统一需求规格、模块需求 | 白皮书回答是否适用。规格直接提供完整要求和验收条件，不能只引用库外的项目需求 |
-| 开发设计 | 概要设计、详细设计、模块设计 | 从职责、架构、状态、流程和资源约束等判断。仅位于 `modules/` 不能证明它是设计 |
+| 开发设计 | 概要设计、详细设计、模块设计 | 入库前逐篇核对[开发设计内容](skills/knowledge-archive/references/delivery.md#开发设计检查)，检查图、流程、函数和结构体能否相互印证。仅位于 `modules/` 不能证明它是设计 |
 | 测试验收 | 测试方案、测试计划、用例、验收规范、检查清单 | `tests/` 内也会筛选。正式验收报告要有范围、判定依据和结论。单次测试结果、执行记录、通过数和截图不收录 |
 | 接口与集成 | Binary API、GoVPP、REST、SDK、报文协议、集成手册 | `modules/` 和版本发布目录里的 API 参考也放在这里 |
 | 部署与运维 | 用户手册、配置参考、编译、打包、部署、维护、升级、排障、回退 | CLI 参考归运维，单独的命令清单不能替代用户手册 |
