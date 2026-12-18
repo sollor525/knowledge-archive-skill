@@ -141,7 +141,7 @@ def archive(args, repo, root, project, named):
     # 先验证输入，避免无效或敏感的资料创建空库。获取锁后再次核对所依据的清单。
     baseline = library.load(root)
     incoming = collect(repo, project, args.paths, args.ref, args.version, args.topic, args.category,
-                       skipped, baseline["files"], allow_empty=bool(wanted))
+                       skipped, baseline["files"], allow_empty=bool(wanted), include_research="立项研究" in wanted)
     if not args.topic:
         check_project(baseline["files"], project, repo, named)
     incoming = align_versions(baseline["files"], incoming, args.version, args.category)

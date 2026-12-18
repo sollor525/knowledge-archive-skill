@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import reading
-from categories import FOLDERS
+from categories import FOLDERS, REQUIREMENTS
 from sources import classify, component, digest, eligible, relative, safe_path, title_of
 
 
@@ -254,7 +254,8 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
         if organize and not old["topic"]:
             # 旧分类曾以 modules/ 为准，必须从还原的原文重新判断，不能沿用错误标签。
             title = title_of(old["source"], body)
-            kind = classify(old["source"], title, body, old.get("override"))
+            kind = classify(old["source"], title, body, old.get("override"),
+                            include_research=old["category"] == REQUIREMENTS)
             if not kind:
                 counts["移出"] += 1
                 continue
@@ -279,6 +280,9 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
             # 同一正文只替换本次复核的用途。纠正旧版误列的项目需求入口，同时保留未复核的用途。
             if "delivery" in info:
                 retained = set(prior.get("delivery", [])).difference(checked_topics)
+                if "立项研究" in info["delivery"]:
+                    # 独立研究的章节可能曾被旧版误列为规格或设计，复核后去掉这些错误入口。
+                    retained.clear()
                 roles = sorted(retained.union(info["delivery"]))
                 if roles != prior.get("delivery", []):
                     files[key]["delivery"] = roles

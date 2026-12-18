@@ -17,6 +17,8 @@
 
 > 使用 $project-docs 把白皮书独立写给使用者，合并同版项目需求与产品需求，保留每条验收条件。补齐用户手册，说明怎样设置、查看结果和恢复，逐项解释配置的用途。
 
+> 使用 $project-docs 分开写面向客户的功能白皮书和内部立项研究。检查关闭可选功能后的客户价值，按实际采购类别核对市场规模、重叠关系、来源和立项建议。
+
 > 使用 $knowledge-archive 查一下当前项目消息队列的重试要求，列出原文位置，再核对当前实现。
 
 > 使用 $project-docs 核实本版交付能力并补齐手册，完成后使用 $knowledge-archive 同步到项目知识库。确认读者只拿到知识库和发行包就能完成安装与首次使用。
@@ -46,17 +48,18 @@ KB="$skills_dir/knowledge-archive/scripts/kb.py"
 
 | 文档 | 主要检查内容 |
 | --- | --- |
-| [产品白皮书](skills/project-docs/references/product.md#产品白皮书) | 面向用户独立成篇，用业务场景解释价值、适用条件、实际影响与限制 |
+| [产品白皮书](skills/project-docs/references/product.md#产品白皮书) | 以功能、选择、实际效果和限制为主，客户无需查阅内部设计或技术选型 |
+| [立项调研与市场分析](skills/project-docs/references/market.md) | 按需独立成篇，按采购替代关系划分市场，核查来源、统计范围及重叠，说明方案和验证条件 |
 | [统一需求规格](skills/project-docs/references/product.md#需求规格) | 同版项目需求与产品需求共用完整正文，保留编号、子条款、例外与验收条件 |
 | [用户手册](skills/project-docs/references/guides.md#用户手册) | 面向实际使用者，按任务说明配置、操作、查看、验证和恢复，提供[逐项配置说明](skills/project-docs/references/guides.md#逐项配置说明) |
-| [概要、详细及模块设计](skills/project-docs/references/design.md) | 详细设计和模块设计需有流程图、流程说明、核心函数和核心结构体，解释状态归属、异常与恢复。参见[完整模块示例](skills/project-docs/references/module-example.md) |
+| [概要、详细及模块设计](skills/project-docs/references/design.md) | 概要和详细设计分别画出端到端与跨模块流程。多模块系统按职责拆分分册，逐篇核对流程图、步骤、核心函数、主要数据结构和异常恢复。参见[完整模块示例](skills/project-docs/references/module-example.md) |
 | [测试、验收和项目记录](skills/project-docs/references/acceptance.md) | 覆盖、方法、预期、证据和结论。区分交付材料与开发过程记录 |
 | [接口和命令参考](skills/project-docs/references/interfaces.md) | API、协议、SDK、配置、CLI 的调用条件、输入输出与失败语义 |
 | [编译、打包、部署与运维](skills/project-docs/references/guides.md) | 按平台和角色从准备材料到验证结果、处理失败与回退 |
 
 ### 按变更更新与复核
 
-[版本取证与复核方法](skills/project-docs/references/revision.md)区分主题、工作区、分支和发布版本。核对时，先逐项检查现有说法，再从本版可用功能反查遗漏，最后沿读者入口验证结果。这一做法参考了 OpenAI 的 [docs-sync](https://github.com/openai/openai-agents-js/blob/main/.agents/skills/docs-sync/SKILL.md) 和 Microsoft 的 [doc-writer](https://github.com/microsoft/vscode-docs/blob/main/.github/skills/doc-writer/SKILL.md)。
+[版本取证与复核方法](skills/project-docs/references/revision.md)区分主题、工作区、分支和发布版本。核对时，先逐项检查现有说法，再从本版可用功能反查遗漏，最后沿读者入口验证结果。产品定位或用语变化时，用[同一条业务路径](skills/project-docs/references/revision.md#从一项产品决定查到所有受影响的文档)复核需求、图表、各模块、公开设置和验收判据。这一做法参考了 OpenAI 的 [docs-sync](https://github.com/openai/openai-agents-js/blob/main/.agents/skills/docs-sync/SKILL.md) 和 Microsoft 的 [doc-writer](https://github.com/microsoft/vscode-docs/blob/main/.github/skills/doc-writer/SKILL.md)。
 
 [同一主题的四种写法](skills/project-docs/references/structure.md#同一个主题四种读者任务)参考了 GitHub 的 [documentation-writer](https://github.com/github/awesome-copilot/blob/main/skills/documentation-writer/SKILL.md)。[架构说明](skills/project-docs/references/design.md#怎样让架构说明可用于开发)借鉴 [document-architecture](https://github.com/soderlind/skills/blob/main/skills/document-architecture/SKILL.md) 对系统边界和关键约束的检查。[独立阅读检查](skills/project-docs/references/revision.md#只给读者交付物再读一遍)参考 Anthropic 的 [doc-coauthoring](https://github.com/anthropics/skills/blob/main/skills/doc-coauthoring/SKILL.md)。这些技能供了解编写方法，使用本仓库时无需另行安装。
 
@@ -120,7 +123,13 @@ python3 "$KB" archive --version v2 --require "$items" docs/delivery
 - `项目需求` 和 `产品需求` 都指向 `需求`。检查拒绝同篇兼作白皮书与规格，也会提示同版重复的项目级需求入口。合并时优先复用已归档源路径。模块细节可另行收录。
 - `用户手册` 单独检查手册入口及配置和查看方式的正文线索。`使用说明` 仍可用于单独核对快速入门等短指南。逐项核对本版所有公开设置的作用、默认值、范围、修改影响和查看方法。配置参考另成分册时，随同版手册一起归档，从手册链接到对应条目。
 
-确认预览后，用相同参数发布并回读。
+正式[立项研究](skills/knowledge-archive/references/delivery.md#立项研究与市场分析)仅在明确选入时单独核对，仍放在“需求文档”。内部研究与白皮书、项目规格分开。研究不是常规交付的必选项。先确认目标库读者有权阅读，再按实际文件预览。`--require` 核对交付事项，选入的其他合格文件也会归档。
+
+```bash
+python3 "$KB" archive --version v2 --require 立项研究 docs/market-analysis.md
+```
+
+确认每批预览后，用对应的相同参数加 `--apply` 发布并回读。下例对应前面的常规交付。
 
 ```bash
 python3 "$KB" archive --version v2 --require "$items" docs/delivery --apply
@@ -188,7 +197,7 @@ python3 "$KB" search --project-only --version v2
 
 | 栏目 | 适合保存 | 典型边界 |
 | --- | --- | --- |
-| 需求文档 | 产品白皮书、统一需求规格、模块需求 | 白皮书回答是否适用。规格直接提供完整要求和验收条件，不能只引用库外的项目需求 |
+| 需求文档 | 产品白皮书、统一需求规格、模块需求、可选的内部立项研究 | 白皮书回答是否适用。规格直接提供完整要求和验收条件，不能只引用库外的项目需求 |
 | 开发设计 | 概要设计、详细设计、模块设计 | 入库前逐篇核对[开发设计内容](skills/knowledge-archive/references/delivery.md#开发设计检查)，检查图、流程、函数和结构体能否相互印证。仅位于 `modules/` 不能证明它是设计 |
 | 测试验收 | 测试方案、测试计划、用例、验收规范、检查清单 | `tests/` 内也会筛选。正式验收报告要有范围、判定依据和结论。单次测试结果、执行记录、通过数和截图不收录 |
 | 接口与集成 | Binary API、GoVPP、REST、SDK、报文协议、集成手册 | `modules/` 和版本发布目录里的 API 参考也放在这里 |
@@ -236,4 +245,4 @@ python3 "$KB" --project 订单服务 organize --prefer-version v2 --apply
 python3 -B -m unittest discover -s tests -v
 ```
 
-测试覆盖编写规范的内部链接和 Markdown 检查工具，并在临时目录构造多项目、Git 快照和旧版库，覆盖五类筛选、交付缺项与补写后发布、任务导航、测试与单次结果的区分、关联阅读、增量更新、原文恢复、用户文件保护及失败回退。
+测试覆盖编写规范的内部链接和 Markdown 检查工具，并在临时目录构造多项目、Git 快照和旧版库，覆盖五类筛选、内部研究的选入与排除、交付缺项与补写后发布、任务导航、测试与单次结果的区分、关联阅读、增量更新、原文恢复、用户文件保护及失败回退。

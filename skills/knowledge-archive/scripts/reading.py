@@ -7,7 +7,8 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote
 
-from categories import DESIGN, FOLDERS, PROCESS, REQUIREMENTS, design_kind, excluded, words
+from categories import (DESIGN, FOLDERS, PROCESS, REQUIREMENTS, WHITEPAPER, design_kind, excluded,
+                        research_document, words)
 from sources import component, digest, relative
 
 
@@ -62,6 +63,10 @@ def pairs(files):
         prefix, kind, file = match.groups()
         side = "需求" if kind.casefold().startswith("require") or kind == "需求" else "设计"
         if info["category"] != (REQUIREMENTS if side == "需求" else DESIGN):
+            continue
+        # 同栏目的客户白皮书和立项研究不是模块需求，不能因文件同名自动附上开发设计。
+        if side == "需求" and (WHITEPAPER.search(words(info["title"] + " " + PurePosixPath(file).stem))
+                              or research_document(info["source"], info["title"])):
             continue
         stem = PurePosixPath(file).with_suffix("").as_posix()
         pair = (info["project"], info["version"], prefix, stem)
@@ -241,7 +246,7 @@ def delivery_links(rows, page):
     lines = ["## 按任务查阅", ""]
     # 先列产品和使用入口，再列交付与研发参考，避免按字符排序时 CLI 总排在最前面。
     order = {name: index for index, name in enumerate(
-        ("白皮书", "需求", "用户手册", "使用说明", "部署", "维护", "CLI", "API", "编译", "打包",
+        ("白皮书", "需求", "立项研究", "用户手册", "使用说明", "部署", "维护", "CLI", "API", "编译", "打包",
          "概要设计", "详细设计", "模块设计", "测试验收"))}
     for version, topics in sorted(by_version.items()):
         lines.extend(["### " + escape(version), "", "| 查阅内容 | 文档 |", "| --- | --- |"])

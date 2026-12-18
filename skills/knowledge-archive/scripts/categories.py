@@ -27,11 +27,18 @@ EXCLUDED = re.compile(
     r"(?:测试|验证|回归|实测|压测|运行|复测|联调|自测|单测)报告", re.I)
 # 工作过程可能出现在正式目录里。优先按文件自身的用途过滤，不因正文引用开发历史而排除整篇。
 PROCESS = re.compile(
-    r"草稿|初稿|讨论稿|临时方案|开会记录|会议记录|研发计划|开发计划|开发日志|开发记录|进度报告|"
+    r"草稿|草案|初稿|讨论稿|临时方案|开会记录|会议记录|访谈记录|研发计划|开发计划|开发日志|开发记录|进度报告|"
     r"实施记录|阶段总结|迭代总结|排查记录|修复过程|问题跟踪|交接记录|联调纪要|任务拆解|实施计划|"
     r"(?<![a-z])(?:drafts?|wip|work in progress|work ?logs?|dev ?logs?|development plan|"
     r"implementation plan|roadmap|sprint notes|status update|meeting notes|handoff notes)(?![a-z])")
 WHITEPAPER = re.compile(r"白皮书|(?<![a-z])white ?papers?(?![a-z])")
+# 仅从篇名和文件名识别立项研究。功能名含“市场分析”的手册和模块设计按原用途分类。
+RESEARCH = re.compile(
+    r"立项(?:调研|研究)|市场(?:调研|研究|分析)|(?<![a-z])market (?:research|analysis)(?![a-z])")
+MARKET_REPORT = re.compile(r"\bmarket (?:research|analysis) report\b")
+RESEARCH_NOTES = re.compile(
+    r"笔记|纪要|访谈|调研记录|原始记录|问卷|调研提纲|调研计划|"
+    r"\b(?:notes?|interviews?|questionnaires?|transcripts?|research plan)\b")
 MANUAL = re.compile(r"用户手册|用户指南|使用手册|(?<![a-z])user (?:manual|guide)(?![a-z])")
 USAGE = re.compile(
     MANUAL.pattern + r"|使用说明|使用指南|操作手册|快速上手|快速入门|入门指南|"
@@ -122,7 +129,23 @@ def acceptance(sections, identity):
     return ""
 
 
-def classify(name, title, body=b"", override=None):
+def research_document(name, title):
+    """按篇名识别研究，避免把市场分析软件的手册、设计和验收方案当作市场研究。"""
+    other_kinds = (SPEC, OPS, USAGE, PLAN, API, CLI, WHITEPAPER, REQ)
+    for text in (words(title), words(PurePosixPath(name).stem)):
+        match = RESEARCH.search(text)
+        if match:
+            tail = text[match.end():].lstrip()
+            # 联合题名交给交付检查判断是否把不同读者的资料写在了一起。
+            if re.match(r"(?:报告)?[与及和+]|(?:report )?and\b", tail):
+                return True
+            return not any(p.search(tail) for p in other_kinds)
+        if any(p.search(text) for p in other_kinds):
+            return False
+    return False
+
+
+def classify(name, title, body=b"", override=None, *, include_research=False):
     """按文档本身的用途分类。拒绝单次结果和过程资料，无法确认用途时返回空串。"""
     path = PurePosixPath(name)
     if excluded(name) or excluded(title):
@@ -132,11 +155,21 @@ def classify(name, title, body=b"", override=None):
     dirs = {words(part) for part in path.parent.parts}
     if (dirs & {"proposals", "reports", "results", "test results", "test reports", "logs", "提案", "测试结果"}
             or PROCESS.search(identity) or any(PROCESS.fullmatch(part) for part in dirs)
-            or re.search(r"提案|调研|整改方案|差距分析|工作计划|任务清单|历史资料|同步完成|"
+            or re.search(r"提案|整改方案|差距分析|工作计划|任务清单|历史资料|同步完成|"
                          r"\b(?:gap analysis|remediation plan|project sync|worklog)\b", identity)):
         return ""
 
     sections, intro = outline(body)
+    if research_document(name, title):
+        # 只豁免正式英文篇名中的 report，保留对执行结果、过程笔记和工作目录的过滤。
+        label = MARKET_REPORT.sub("", heading)
+        filename = "" if stem == "report" else MARKET_REPORT.sub("", stem)
+        if (not include_research or RESEARCH_NOTES.search(identity) or any(RESEARCH_NOTES.fullmatch(p) for p in dirs)
+                or RESULT.search(label + " " + filename) or result_summary(intro, sections)):
+            return ""
+        return REQUIREMENTS
+    if "调研" in identity:
+        return ""
     # 正式验收报告须同时写出依据、覆盖范围和结论，单独的通过数或截图不能代替它。
     if re.search(r"验收报告|acceptance report", identity):
         formal = all(re.search(p, sections) for p in ("范围|scope", "标准|依据|准则|criteria", "结论|签收|decision"))

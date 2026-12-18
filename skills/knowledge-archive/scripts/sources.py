@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 
-from categories import canonical, classify, excluded
+from categories import REQUIREMENTS, canonical, classify, excluded
 
 
 DOCUMENTS = {".md", ".markdown"}
@@ -212,7 +212,8 @@ def title_of(name, data):
     return title or yaml_title or PurePosixPath(name).stem
 
 
-def collect(repo, project, paths, ref, version, topic, category, skipped=None, previous=None, allow_empty=False):
+def collect(repo, project, paths, ref, version, topic, category, skipped=None, previous=None, allow_empty=False,
+            *, include_research=False):
     """按五类或指定专题收集原件，记录未能确认用途的文件。重名冲突中止整批。"""
     label, commit = revision(repo, ref)
     if topic:
@@ -244,7 +245,9 @@ def collect(repo, project, paths, ref, version, topic, category, skipped=None, p
             # 指定分类只影响本次选定资料。已有人工选择仅在相同来源和版本中继承。
             old = (previous or {}).get(target, {})
             choice = category or (old.get("override") if old.get("workspace") == identity else None)
-            kind = (choice or "技术指南") if topic else classify(key, title, data, choice)
+            # 整目录更新不能从上次的分类继承内部研究的发布范围。兼容按文件显式归类的用法。
+            selected = include_research or (category == REQUIREMENTS and name == key)
+            kind = (choice or "技术指南") if topic else classify(key, title, data, choice, include_research=selected)
             if not kind or not eligible(key, title):
                 if skipped is not None:
                     skipped.add(key)

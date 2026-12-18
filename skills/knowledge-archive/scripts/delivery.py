@@ -5,13 +5,15 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 
 import reading
-from categories import (ACCEPTANCE, API, CLI, DESIGN, INTEGRATION, MANUAL, OPERATIONS, PLAN, REQUIREMENTS, USAGE,
-                        WHITEPAPER, design_kind, words)
+from categories import (ACCEPTANCE, API, CLI, DESIGN, INTEGRATION, MANUAL, OPERATIONS, PLAN, REQUIREMENTS,
+                        RESEARCH, USAGE, WHITEPAPER, design_kind, research_document, words)
 
 
-# 编译、部署等可合订。白皮书和项目级需求分别面向用户与交付团队，需独立核对。
+# 编译、部署等可合订。产品资料按读者分开，内部研究仅在明确选中时检查。
+PRODUCT_PAGES = {"白皮书", "需求", "立项研究"}
 TOPICS = {
     "白皮书": WHITEPAPER,
+    "立项研究": RESEARCH,
     "需求": re.compile(r"需求(?:说明|文档|规格)|(?:项目|产品)需求|产品规格|(?:^|[与及和、])需求$|"
                      r"(?<![a-z])(?:requirements?|prd|srs)(?![a-z])"),
     "用户手册": MANUAL,
@@ -41,7 +43,7 @@ def required(value):
     """解析此次适用的交付事项。拼写错误直接报错，防止漏检。"""
     choices = {key.casefold(): key for key in TOPICS}
     choices.update({"需求文档": "需求", "项目需求": "需求", "产品需求": "需求", "需求规格": "需求", "产品需求规格": "需求",
-                    "运维": "维护", "验收": "测试验收"})
+                    "市场分析": "立项研究", "立项调研": "立项研究", "运维": "维护", "验收": "测试验收"})
     names = [word.strip().casefold() for word in re.split("[,，]", value)]
     if not all(name in choices for name in names):
         raise ValueError("请用逗号列出交付事项，可选 " + "、".join(TOPICS))
@@ -92,10 +94,18 @@ def evidence(info, body):
     if not covered:
         return set(), False
 
+    # 立项研究可能讨论“产品需求”“部署架构”等议题，不能凭小节认领其他交付物，反之亦然。
+    if info["category"] == REQUIREMENTS and research_document(info["source"], info["title"]):
+        if WHITEPAPER.search(document) or TOPICS["需求"].search(document):
+            raise ValueError(f'{info["source"]} 请将立项研究与白皮书、需求规格分开，再分别交付')
+        return {"立项研究"}, True
+
     # API 示例、CLI 参考和产品操作手册的读者不同。不能用“API 使用指南”充当用户手册。
     topics = set()
     for name, pattern in TOPICS.items():
-        if name in {"白皮书", "需求"} and info["category"] != REQUIREMENTS:
+        if name == "立项研究" or (name in PRODUCT_PAGES and info["category"] != REQUIREMENTS):
+            continue
+        if name in {"概要设计", "详细设计", "模块设计"} and info["category"] != DESIGN:
             continue
         if name == "用户手册" and (info["category"] != OPERATIONS or manual_missing):
             continue
@@ -139,7 +149,7 @@ def evidence(info, body):
 
 def check_product_pages(incoming, existing):
     """核对本批涉及的同版项目入口。拒绝重复规格及两个用途共用原文，保留其他版本与专题。"""
-    current = [info for info, _ in incoming.values() if {"白皮书", "需求"}.intersection(info.get("delivery", []))]
+    current = [info for info, _ in incoming.values() if PRODUCT_PAGES.intersection(info.get("delivery", []))]
     if not current:
         return
     # 调用方每批只处理一个项目的一个版本。原位更新以新正文为准，其余旧入口仍在目录中。
@@ -151,10 +161,12 @@ def check_product_pages(incoming, existing):
     if len(specs) > 1:
         paths = "、".join(sorted(info["source"] for info in specs))
         raise ValueError(f"同版项目需求与产品需求请合并到一份完整规格，复用已归档的源路径 {paths}")
-    if specs:
-        for info in current:
-            if "白皮书" in info.get("delivery", []) and info["sha256"] == specs[0]["sha256"]:
-                raise ValueError(f'白皮书与需求原文相同，请按读者分开编写 {info["source"]}、{specs[0]["source"]}')
+    seen = {}
+    for info in current:
+        for role in sorted(PRODUCT_PAGES.intersection(info.get("delivery", []))):
+            other, source = seen.setdefault(info["sha256"], (role, info["source"]))
+            if role != other:
+                raise ValueError(f'{other}与{role}原文相同，请按读者分开编写 {source}、{info["source"]}')
 
 
 def check(incoming, wanted, existing):
