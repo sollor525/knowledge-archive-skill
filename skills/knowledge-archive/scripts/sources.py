@@ -213,7 +213,7 @@ def title_of(name, data):
 
 
 def collect(repo, project, paths, ref, version, topic, category, skipped=None, previous=None, allow_empty=False,
-            *, include_research=False):
+            *, include_research=False, overrides=None):
     """按五类或指定专题收集原件，记录未能确认用途的文件。重名冲突中止整批。"""
     label, commit = revision(repo, ref)
     if topic:
@@ -242,9 +242,11 @@ def collect(repo, project, paths, ref, version, topic, category, skipped=None, p
                     edition = "工作区"
             folder = prefix if topic and not version else prefix + "/" + component(edition)
             target = relative(folder + "/" + key)
-            # 指定分类只影响本次选定资料。已有人工选择仅在相同来源和版本中继承。
+            # 普通归档只继承同来源同版本的分类。原位同步可沿用原条目的显式分类。
             old = (previous or {}).get(target, {})
-            choice = category or (old.get("override") if old.get("workspace") == identity else None)
+            choice = category or (overrides or {}).get(key)
+            if not choice and old.get("workspace") == identity:
+                choice = old.get("override")
             # 整目录更新不能从上次的分类继承内部研究的发布范围。兼容按文件显式归类的用法。
             selected = include_research or (category == REQUIREMENTS and name == key)
             kind = (choice or "技术指南") if topic else classify(key, title, data, choice, include_research=selected)

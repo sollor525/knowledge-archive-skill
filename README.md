@@ -1,6 +1,6 @@
 # knowledge-archive-skill
 
-本仓库提供两个可以单独使用的 Codex 技能。一个负责把项目文档写到读者能够使用的程度，另一个负责把核实过的交付材料按项目和版本整理成长期知识库。
+本仓库提供两个可以单独使用的 Codex 技能。`project-docs` 维护本地项目文档和索引，`knowledge-archive` 将核实过的正文同步到知识库。日常更新时，同一篇文档在本地和库内各保留一份最新正文。
 
 | 用途 | 入口 | 交付结果 |
 | --- | --- | --- |
@@ -43,6 +43,8 @@ KB="$skills_dir/knowledge-archive/scripts/kb.py"
 上面的命令保留已安装的同名目录或链接。也可以只将 `skills/project-docs` 或 `skills/knowledge-archive` 完整复制到个人技能目录。打开新的 Codex 会话后即可调用。仅写作和评审时无需配置知识库。
 
 ## 项目文档编写规范
+
+技术文档默认面向具备本领域专业基础的读者。直接使用 TCP、IP、VLAN 等常用术语，项目特有或容易混淆的概念首次出现时说明适用范围。用具体场景说明执行组件、判断条件、动作和结果，正文、表格、流程图统一用词。详见[语言与版式](skills/project-docs/references/structure.md#语言与版式)。
 
 先按[文档组织和格式](skills/project-docs/references/structure.md)确定读者、版本、入口和篇章关系，再按任务选择具体规范。
 
@@ -96,7 +98,7 @@ python3 -B "$skills_dir/project-docs/scripts/check_docs.py" --entry README.md do
 - 库目录要在源项目之外。Windows 盘符路径可以写成 `D:/Notes/MyVault`，WSL 也能直接使用已挂载的 `/mnt/d/Notes/MyVault`。
 - 未配置别名时取 Git 根目录名或当前普通目录名。Git 子目录中也可以查库。普通文件夹可用 `--repo /目录` 明确根目录。不同位置的同名项目会提示确认别名。
 - 配置路径可由环境变量 `KNOWLEDGE_ARCHIVE_CONFIG` 指定。库路径按 `--root`、`KNOWLEDGE_ARCHIVE_ROOT`、个人配置的顺序取值。临时改库时关闭自动归档偏好。
-- `auto_archive` 是给 Skill 的任务内偏好，默认关闭。启用后，Skill 在已获授权的任务中归档刚完成的正式文档。用户当次指示优先。没有常驻进程、定时任务或目录监听。
+- `auto_archive` 是给 Skill 的任务内偏好，默认关闭。用户或项目协作约定已授权直接同步时，Skill 在当前任务内更新对应的正式文档。用户当次指示优先。没有常驻进程、定时任务或目录监听。
 - 脚本只向本地目录写入。同步软件如何上传和共享文件取决于该目录的设置。个人配置、清单及项目资料请留在本仓库之外。
 
 ## 先补齐项目交付文档
@@ -107,6 +109,19 @@ python3 -B "$skills_dir/project-docs/scripts/check_docs.py" --entry README.md do
 
 查询和只读检查不会补写或同步。用户限定单个模块、文件或只收录现有资料时遵守指定范围。跨项目的通用笔记单独放入共享专题。
 
+## 本地文档直接同步
+
+本地项目的正式正文兼作知识库备份。新增、变更、修复或移除功能时，先更新原文、图表、示例和索引。核对库内版本，合并仍适用的改动。预览只应包含本项目受影响的文档和必要的链接、目录变更。以下示例更新一份已归档的手册。
+
+```bash
+python3 "$KB" archive --latest docs/用户手册.md
+python3 "$KB" archive --latest docs/用户手册.md --apply
+python3 "$KB" verify
+python3 "$KB" archive --latest docs/用户手册.md
+```
+
+从知识库首页检查正文和链接。最后一次预览应显示零新增、零更新，而且没有跳过目标文档。首次收录、整套交付或变更交付范围时，按下节示例选择 `--require` 事项。
+
 ## 从另一个项目开始
 
 切到已有项目后运行。全局参数 `--root`、`--repo`、`--project` 放在子命令前。所有源文件均使用相对项目根的路径。
@@ -115,7 +130,7 @@ python3 -B "$skills_dir/project-docs/scripts/check_docs.py" --entry README.md do
 cd /work/team-a/service
 python3 "$KB" status
 items='白皮书,需求,用户手册,概要设计,详细设计,模块设计,编译,打包,部署,维护,API,CLI,测试验收'
-python3 "$KB" archive --version v2 --require "$items" docs/delivery
+python3 "$KB" archive --latest --version v2 --require "$items" docs/delivery
 ```
 
 把示例版本、事项和路径换成本次交付的实际范围。`--require` 按本次选中的同版原文检查标题和章节是否有正文。缺项、空文档或混用版本时会报错。脚本列出的“待核实”只说明找到了相关章节，步骤是否可用、模块是否完整仍需核实。不要通过删掉适用事项来跳过补写。
@@ -126,13 +141,13 @@ python3 "$KB" archive --version v2 --require "$items" docs/delivery
 正式[立项研究](skills/knowledge-archive/references/delivery.md#立项研究与市场分析)仅在明确选入时单独核对，仍放在“需求文档”。内部研究与白皮书、项目规格分开。研究不是常规交付的必选项。先确认目标库读者有权阅读，再按实际文件预览。`--require` 核对交付事项，选入的其他合格文件也会归档。
 
 ```bash
-python3 "$KB" archive --version v2 --require 立项研究 docs/market-analysis.md
+python3 "$KB" archive --latest --version v2 --require 立项研究 docs/market-analysis.md
 ```
 
 确认每批预览后，用对应的相同参数加 `--apply` 发布并回读。下例对应前面的常规交付。
 
 ```bash
-python3 "$KB" archive --version v2 --require "$items" docs/delivery --apply
+python3 "$KB" archive --latest --version v2 --require "$items" docs/delivery --apply
 python3 "$KB" verify
 python3 "$KB" search --project-only --version v2
 ```
@@ -211,7 +226,11 @@ python3 "$KB" search --project-only --version v2
 
 ### 版本与更新
 
-`--ref` 读取本地 Git 快照。省略时读取磁盘文件，工作区提交号仅表示当时的基线。默认版本取分支名或提交，普通文件夹与未跟踪资料记为“工作区”。使用 `--version` 可以选择特定版本名。保留多个快照时请指定不同版本。
+- **日常同步**使用 `archive --latest`，按项目和源路径更新唯一条目。省略 `--version` 时沿用已有条目的版本，新文档默认为“工作区”。版本升级时显式指定已核实的版本。数字版本回退、同源多版本、个人批注等冲突会阻止更新。历史变更通过 Git 追溯。
+- **文件改名**后先修复引用，再用 `archive --latest --rename docs/旧名.md docs/新名.md docs/新名.md docs/引用文档.md` 预览。`--rename` 的两个参数指定映射，后面的路径指定本批源文件。核对后加 `--apply`。仅标题相似不能证明两篇文档相同。
+- **历史快照和共享专题**分别使用 `--ref` 和 `--topic`，均不与 `--latest` 组合。
+
+不选 `--latest` 时，`--ref` 读取本地 Git 快照。省略时读取磁盘文件，工作区提交号仅表示当时的基线。默认版本取分支名或提交，普通文件夹与未跟踪资料记为“工作区”。使用 `--version` 可以选择特定版本名。保留多个快照时请指定不同版本。
 
 同一来源且内容一致的共享笔记在归档项目目录时会复用。后续仅在项目中更新时，修改内容不会自动写入共享专题。
 

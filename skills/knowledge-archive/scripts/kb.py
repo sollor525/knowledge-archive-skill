@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +14,7 @@ from pathlib import Path
 import delivery
 import library
 import reading
-from sources import DOCUMENTS, collect, component, digest, local_path, project_root, revision, safe_path
+from sources import DOCUMENTS, collect, component, digest, git, local_path, project_root, relative, revision, safe_path
 
 
 def settings(args, repo):
@@ -64,6 +65,10 @@ def parser():
     save.add_argument("paths", nargs="+", help="相对项目根的目录或 Markdown 正式文档")
     save.add_argument("--ref", help="从本地 Git 分支、标签或提交读取")
     save.add_argument("--version", help="用于检索和区分文档的版本名")
+    save.add_argument("--latest", action="store_true",
+                      help="按项目源路径更新唯一正文，未指定版本时沿用原条目的版本")
+    save.add_argument("--rename", nargs=2, action="append", default=[], metavar=("旧源路径", "新源路径"),
+                      help="配合 --latest 明确指定已核实的源文件改名，可重复")
     save.add_argument("--topic", help="将可跨项目复用的资料归入指定公共专题")
     save.add_argument("--category", help="指定项目类别（需求文档、开发设计、测试验收、接口与集成、部署与运维）")
     save.add_argument("--require", metavar="事项列表",
@@ -130,31 +135,121 @@ def align_versions(files, incoming, version, category):
     return aligned
 
 
+def align_latest(files, incoming, project, version, renames, repo):
+    """只按唯一来源或明确的改名映射更新。标题或摘要相同仅提示核对。"""
+    known = {}
+    for key, info in files.items():
+        if info["project"] == project and not info["topic"]:
+            known.setdefault(info["source"], []).append(key)
+    selected = {item["source"] for item, _ in incoming.values()}
+    moves = {}
+    for old, new in renames:
+        old, new = relative(old), relative(new)
+        if new not in selected or old in selected or new in moves or old in moves.values():
+            raise ValueError(f"改名映射冲突或新文件未选入 {old} → {new}")
+        if (old in known) == (new in known):
+            raise ValueError(f"改名前后应只有一个已归档来源 {old} → {new}")
+        if old in known:  # 已成功改名的重复预览仍能按新来源核对
+            moves[new] = old
+
+    def numeric(label):
+        if re.fullmatch(r"[vV]?\d+(?:\.\d+){0,3}", label):
+            parts = tuple(map(int, label.lstrip("vV").split(".")))
+            return parts + (0,) * (4 - len(parts))
+
+    result, previous = {}, {}
+    for info, body in incoming.values():
+        source = info["source"]
+        keys = known.get(moves.get(source, source), [])
+        if len(keys) > 1:
+            raise ValueError(f"同一来源已存在多个版本，请先核对 {source}：{keys}")
+        old = files[keys[0]] if keys else None
+        if not old:
+            for added, _ in result.values():
+                if info["sha256"] == added["sha256"]:
+                    raise ValueError(f"本批有相同正文 {added['source']} 与 {source}")
+            for candidates in known.values():
+                for candidate in candidates:
+                    other = files[candidate]
+                    if other["title"] == info["title"] or other["sha256"] == info["sha256"]:
+                        raise ValueError(f"请核对是否改名 {other['source']} → {source}，确认后用 --rename 指定")
+        edition = version or (old["version"] if old else "工作区")
+        key = relative(f"项目/{project}/{edition}/{source}")
+        if old:
+            a, b = numeric(old["version"]), numeric(edition)
+            if a and b and b < a:
+                raise ValueError(f"库内版本较新，先核实并合并 {source}：{old['version']} → {edition}")
+            # 旧工作树可能与库内正文采用同一版本号，不能只比较标签。
+            head, saved = info["commit"], old["commit"]
+            if (not version and info["sha256"] != old["sha256"] and head != saved
+                    and all(re.fullmatch(r"[a-f0-9]{40,64}", ref) for ref in (head, saved))
+                    and git(repo, "merge-base", head, saved, optional=True).strip() == head.encode()):
+                raise ValueError(f"库内提交较新，先合并 {source} 并核实适用版本，再指定 --version")
+            previous[key] = keys[0]
+            if key != keys[0]:
+                print("更新来源", keys[0], "→", key)
+        result[key] = (dict(info, version=edition), body)
+    return result, previous
+
+
 def archive(args, repo, root, project, named):
     """收集获选文件并预检。本地执行时用互斥锁覆盖清单读取至数据提交的全过程。"""
     if root == repo or root in repo.parents or repo in root.parents:
         raise ValueError("请把知识库放在源项目目录以外，避免把备份再次归档")
+    if args.latest and (args.ref or args.topic):
+        raise ValueError("--latest 只同步项目本地正文，不能与 --ref 或 --topic 合用")
+    if args.rename and not args.latest:
+        raise ValueError("--rename 需要同时选择 --latest")
     if args.topic and args.require is not None:
         raise ValueError("--require 仅用于项目交付，不能与 --topic 一起使用")
     wanted = delivery.required(args.require) if args.require is not None else []
     skipped = set()
     # 先验证输入，避免无效或敏感的资料创建空库。获取锁后再次核对所依据的清单。
     baseline = library.load(root)
+    overrides = {}
+    if args.latest:
+        for item in baseline["files"].values():
+            if item["project"] == project and not item["topic"] and item.get("override"):
+                overrides[item["source"]] = item["override"]
+        for old_name, new_name in args.rename:
+            if relative(old_name) in overrides:
+                overrides[relative(new_name)] = overrides[relative(old_name)]
     incoming = collect(repo, project, args.paths, args.ref, args.version, args.topic, args.category,
-                       skipped, baseline["files"], allow_empty=bool(wanted), include_research="立项研究" in wanted)
+                       skipped, baseline["files"], allow_empty=bool(wanted),
+                       include_research="立项研究" in wanted, overrides=overrides)
     if not args.topic:
         check_project(baseline["files"], project, repo, named)
-    incoming = align_versions(baseline["files"], incoming, args.version, args.category)
+    previous = None
+    if args.latest:
+        incoming, previous = align_latest(baseline["files"], incoming, project, args.version, args.rename, repo)
+    else:
+        incoming = align_versions(baseline["files"], incoming, args.version, args.category)
     for name in sorted(skipped):
         print("跳过", name)
+    if args.latest and any(relative(name) in skipped for name in args.paths):
+        raise ValueError("指定的文档未能归类或不符合正式资料范围，请核对上述路径")
     if wanted:
         # 把缺项留在源项目处理。检查失败时尚未创建库、写入清单或发布任何部分。
-        delivery.check(incoming, wanted, baseline["files"])
+        existing = baseline["files"]
+        if previous:
+            replaced = set(previous.values())
+            existing = {k: v for k, v in existing.items() if k not in replaced}
+        delivery.check(incoming, wanted, existing)
     with library.locked(root) if args.apply else nullcontext():
         old = library.load(root)
         if old != baseline:
             raise ValueError("归档准备期间清单已更新，请重新预览")
-        new, changes, counts = library.prepare(root, old, incoming, checked_topics=wanted)
+        new, changes, counts = library.prepare(root, old, incoming, checked_topics=wanted,
+                                               latest=previous)
+        if args.latest:
+            selected = {new["files"][k]["path"] for k in incoming}
+            for path, (_, after) in sorted(changes.items()):
+                if after is None:
+                    print("移出原路径", path)
+                elif path in new["indexes"]:
+                    print("更新索引", path)
+                elif path not in selected:
+                    print("更新关联文档", path)
         if args.apply:
             library.commit(root, old, new, changes)
     print("已执行" if args.apply else "仅预览", root)

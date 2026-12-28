@@ -199,6 +199,86 @@ class ReadingTests(unittest.TestCase):
         self.assertIn("匹配 0 份", self.cli("search", "--topic", "数据库", "项目私有"))
         self.assertIn("匹配 1 份", self.cli("search", "--project-only", "项目私有"))
 
+    def test_latest_preserves_one_copy_and_delivery(self):
+        """原位升级保留用途和阅读路径，拒绝回退及覆盖手工修改。"""
+        name = "docs/system.md"
+        self.write(name, "# 系统概要设计\n\n## 工作流程\n\n控制服务检查策略和权限后提交请求。")
+        args = ("archive", "--latest", "--version", "v1", "--require", "概要设计", name)
+        self.cli(*args)
+        self.assertFalse(self.root.exists())
+        self.cli(*args, "--apply")
+        path = self.stored(name)
+        revised = "# 系统概要设计\n\n## 工作流程\n\n控制服务检查权限，提交请求并校验设备回执。"
+        self.write(name, revised)
+        self.cli("archive", "--latest", "--version", "v2", name, "--apply")
+        self.assertEqual(self.stored(name), path)
+        info = next(iter(library.load(self.root)["files"].values()))
+        self.assertEqual(info["version"], "v2")
+        self.assertEqual(info["delivery"], ["概要设计"])
+        self.assertEqual(reading.original(info, path.read_bytes()), revised.encode())
+        before = self.tree()
+        self.cli("archive", "--latest", name, "--apply")
+        self.cli(*args, "--apply", fail=True)
+        self.assertEqual(self.tree(), before)
+        self.cli("verify")
+        path.write_bytes(path.read_bytes() + b"\nLocal note\n")
+        before = self.tree()
+        self.cli("archive", "--latest", name, "--apply", fail=True)
+        self.assertEqual(self.tree(), before)
+
+    def test_latest_rename_requires_consistent_references(self):
+        """改名必须明确给出映射，包含引用文档也不能让未修正的链接丢失。"""
+        old, new, guide = "docs/design/a.md", "docs/design/b.md", "docs/design/index-page.md"
+        self.write(old, "# 服务设计\n\n按请求号核对结果。")
+        self.write(guide, "# 调用流程设计\n\n[服务设计](a.md)")
+        self.cli("archive", "--latest", old, guide, "--apply")
+        path = self.stored(old)
+        before = self.tree()
+        (self.repo / old).rename(self.repo / new)
+        self.cli("archive", "--latest", new, "--apply", fail=True)
+        args = ("archive", "--latest", "--rename", old, new, new)
+        self.cli(*args, "--apply", fail=True)
+        self.cli(*args, guide, "--apply", fail=True)
+        self.assertEqual(before, self.tree())
+        self.write(guide, "# 调用流程设计\n\n[服务设计](b.md)")
+        self.cli(*args, guide, "--apply")
+        self.assertEqual(self.stored(new), path)
+        self.assertIn(path.name, self.stored(guide).read_text(encoding="utf-8"))
+        before = self.tree()
+        self.cli(*args, guide, "--apply")
+        self.assertEqual(before, self.tree())
+        self.cli("verify")
+
+    def test_latest_protects_existing_history_and_shared_topics(self):
+        """有多个历史版本时不猜测覆盖目标，专题和历史快照沿用显式归档。"""
+        name = "docs/design/queue.md"
+        self.write(name, "# 队列设计\n\n保存任务并返回编号。")
+        for version in ("v1", "v2"):
+            self.cli("archive", "--version", version, name, "--apply")
+        before = self.tree()
+        for flags in ((), ("--ref", "HEAD"), ("--topic", "队列")):
+            self.cli("archive", "--latest", *flags, name, "--apply", fail=True)
+        self.assertEqual(before, self.tree())
+
+    def test_latest_scopes_updates_to_one_project(self):
+        """仅更新所选项目，其他项目的批注保留在原处。"""
+        name = "docs/design/job.md"
+        self.write(name, "# 任务设计\n\n检查任务状态。")
+        self.cli("archive", "--latest", name, "--apply")
+        other = self.base / "项目 B"
+        self.write(name, "# 任务设计\n\n记录处理结果。", other)
+        self.cli("archive", "--latest", name, "--apply", cwd=other)
+        self.cli("verify")
+        note = self.stored(name)
+        note.write_bytes(note.read_bytes() + b"\nLocal note\n")
+        before = self.tree()
+        self.write(name, "# 任务设计\n\n记录结果并更新任务状态。", other)
+        self.cli("archive", "--latest", name, "--apply", cwd=other)
+        after = self.tree()
+        for key in before:
+            if key.startswith("项目/项目 A/") or key == library.HOME:
+                self.assertEqual(before[key], after[key])
+
     def test_navigation_coverage(self):
         """从首页遍历全部内部导航，确保每个已登记的目录与正文都可打开。"""
         for name in ("docs/requirements/item.md", "docs/design/item.md", "docs/releases/v1/install.md",

@@ -1,4 +1,4 @@
 interface:
   display_name: "项目交付知识库"
-  short_description: "按版本核实并归档客户白皮书、统一需求、手册和模块设计，按需收录立项研究"
-  default_prompt: "使用 $knowledge-archive 核实并同步获准的项目文档，从库内首页回读实际副本，检查白皮书、需求、模块分册和用户手册的用语、内容及跳转。"
+  short_description: "检索项目知识库，核对本地正式文档并原位更新最新正文与目录"
+  default_prompt: "使用 $knowledge-archive 核对本地知识库备份和库内版本，原位更新获准的正式文档，从首页回读并确认同一篇只保留一份最新正文。"

@@ -228,15 +228,52 @@ def snapshot(root, catalog, scopes=None):
         return dict(pool.map(checked, [*managed, *catalog["indexes"]]))
 
 
-def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None, checked_topics=()):
+def update_home(before, generated, prefix, new_project):
+    """兼容旧版知识索引，只替换目标项目的入口，保留其他快捷链接。"""
+    entry = "](" + reading.url(prefix + reading.PROJECT) + ")"
+    link = next(line for line in generated.decode().splitlines() if entry in line)
+    lines = before.decode().splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines) if entry in line]
+    if len(hits) == 1:
+        lines[hits[0]] = link + "\n"
+    elif not hits and new_project:
+        if "## 项目\n" in lines:
+            lines.insert(lines.index("## 项目\n") + 2, link + "\n")
+        else:
+            lines.extend(["\n## 项目\n\n", link + "\n"])
+    else:
+        raise ValueError("无法唯一定位知识索引中的项目入口")
+    return "".join(lines).encode()
+
+
+def plain_links(info, body):
+    """找出阅读副本中只能显示为文本的原文链接。"""
+    text = body.decode()
+    return {raw for start, length, raw in info["edits"]
+            if raw and not reading.INLINE.fullmatch(text[start:start + length])}
+
+
+def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=None, checked_topics=(),
+            latest=None):
     """生成本批更新计划。按已核对的事项更新入口，旧目录和过滤项只经显式整理处理。"""
     if catalog["format"] == 1 and not organize:
         raise ValueError("旧版知识库请先运行 organize 预览，再用 organize --apply 整理")
-    if not organize and needs_migration(catalog):
-        raise ValueError("旧项目分类请先预览 organize，核对后再用 organize --apply 整理")
-    # 日常归档只重排受影响的项目或专题。显式整理和校验才读取全部正文。
     scopes = None if organize else {reading.scope(v) for v, _ in incoming.values()}
-    before = snapshot(root, catalog, scopes)
+    # 单项目更新只读写该项目和公共入口，其他项目可继续使用各自的目录格式。
+    scoped, other_indexes = catalog, {}
+    if latest is not None:
+        if not scopes or len(scopes) != 1 or not next(iter(scopes)).startswith("项目/"):
+            raise ValueError("请为 --latest 选择一个项目的正式文档")
+        prefix = next(iter(scopes)) + "/"
+        other_indexes = {k: v for k, v in catalog["indexes"].items()
+                         if k != HOME and not k.startswith(prefix)}
+        scoped = dict(catalog, files={k: v for k, v in catalog["files"].items() if k.startswith(prefix)},
+                      indexes={k: v for k, v in catalog["indexes"].items() if k not in other_indexes})
+    if not organize and needs_migration(scoped):
+        if latest is not None:
+            raise ValueError("当前项目仍使用旧分类，请先核对本项目目录")
+        raise ValueError("旧项目分类请先预览 organize，核对后再用 organize --apply 整理")
+    before = snapshot(root, scoped, scopes)
     untouched = {}
     files = {}
     bodies = {}
@@ -273,10 +310,19 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
     for key, (info, body) in sorted(incoming.items()):
         if not eligible(info["source"], info["title"]):
             raise ValueError(f'不符合 Markdown 归档范围 {info["source"]}')
-        prior = files.get(key)
-        if prior and any(prior[k] != info[k] for k in ("source", "project", "topic")):
+        previous = latest.get(key, key) if latest is not None else key
+        prior = files.get(previous)
+        if previous != key:
+            if prior is None or key in files or prior["project"] != info["project"] or prior["topic"]:
+                raise ValueError(f"来源冲突 {previous} → {key}")
+            del files[previous], bodies[previous]
+        if prior and latest is not None:
+            roles = set(prior.get("delivery", [])).difference(checked_topics)
+            if roles and "立项研究" not in info.get("delivery", []):
+                info = dict(info, delivery=sorted(roles.union(info.get("delivery", []))))
+        if prior and previous == key and any(prior[k] != info[k] for k in ("source", "project", "topic")):
             raise ValueError(f"其他来源已占用该位置 {key}")
-        if prior and all(prior.get(k) == info.get(k) for k in ("sha256", "category", "version", "override")):
+        if prior and previous == key and all(prior.get(k) == info.get(k) for k in ("sha256", "category", "version", "override")):
             # 同一正文只替换本次复核的用途。纠正旧版误列的项目需求入口，同时保留未复核的用途。
             if "delivery" in info:
                 retained = set(prior.get("delivery", [])).difference(checked_topics)
@@ -297,7 +343,15 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
     reading.arrange(files, preferred)
     all_files = {**untouched, **files}
     pages = reading.indexes(all_files)
-    check_names([*(v["path"] for v in all_files.values()), *pages])
+    if latest is not None:
+        pages = {k: v for k, v in pages.items() if k.startswith(prefix) or k == HOME}
+        if HOME in before and before[HOME] != pages[HOME]:
+            old_home = reading.indexes(catalog["files"])[HOME]
+            if pages[HOME] == old_home:
+                pages[HOME] = before[HOME]
+            elif old_home != before[HOME]:
+                pages[HOME] = update_home(before[HOME], pages[HOME], prefix, not scoped["files"])
+    check_names([*(v["path"] for v in all_files.values()), *pages, *other_indexes])
     targets = reading.references(files, bodies)
     desired = {}
     for key, info in files.items():
@@ -306,6 +360,16 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
         rendered = reading.render(info, bodies[key], targets, checked)
         if reading.original(info, rendered) != bodies[key]:
             raise ValueError(f"阅读副本未能还原原文 {key}")
+        # 即使引用方和改名目标一并选入，也要检查仍指向旧路径的链接。
+        old = scoped["files"].get(latest.get(key, key)) if latest is not None else None
+        if old and before[old["path"]] != rendered:
+            prior_body = before[old["path"]]
+            lost = plain_links(info, rendered) - plain_links(old, prior_body)
+            if lost:
+                original = reading.original(old, prior_body).decode()
+                for link in sorted(lost):
+                    if link in original:
+                        raise ValueError(f'更新会使 {info["source"]} 的原有链接失效，请修订并一同同步 {link}')
         desired[info["path"]] = rendered
     desired.update(pages)
     check_names(set(before) | set(desired))
@@ -323,7 +387,7 @@ def prepare(root, catalog, incoming, *, organize=False, project=None, prefer=Non
     for key in sorted(set(before) - set(desired)):
         changes[key] = (before[key], None)
     updated = {"format": 2, "files": all_files, "preferred": preferred,
-               "indexes": {key: digest(body) for key, body in pages.items()}}
+               "indexes": {**other_indexes, **{key: digest(body) for key, body in pages.items()}}}
     return updated, changes, counts
 
 
